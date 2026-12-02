@@ -1,0 +1,19 @@
+.venv
+.hf_cache
+.vscode
+.uvcache
+__pycache__
+build
+dist
+ArknightsAutoEditor_v1.0.zip
+ArknightsAutoEditor.spec
+
+# 本地运行时依赖（静态 ffmpeg 不入库）
+ffmpeg.exe
+ffprobe.exe
+
+# 自检产物（main.py --check 生成）
+check-report.txt
+
+# 本地便携配置目录
+config/

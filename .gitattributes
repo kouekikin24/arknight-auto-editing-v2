@@ -1,0 +1,38 @@
+# 仓库文本与代码文件统一 LF，二进制文件保持原样
+* -text
+
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/CHANGELOG.md text eol=lf
+/LICENSE text eol=lf
+/README.md text eol=lf
+/arknight.spec text eol=lf
+/build.ps1 text eol=lf
+/pyproject.toml text eol=lf
+/requirements.txt text eol=lf
+/uv.lock text eol=lf
+/analyzer.py text eol=lf
+/app_core.py text eol=lf
+/battle_scope.py text eol=lf
+/frame_types.py text eol=lf
+/gpu_caps.py text eol=lf
+/main.py text eol=lf
+/matcher.py text eol=lf
+/media_utils.py text eol=lf
+/pause_rules.py text eol=lf
+/pipeline.py text eol=lf
+/source_guard.py text eol=lf
+/ui_commands.py text eol=lf
+/ui_prefs.py text eol=lf
+tools/** text eol=lf
+qt_ui/** text eol=lf
+video_io/** text eol=lf
+exporter/** text eol=lf
+editor_session/** text eol=lf
+
+*.png binary
+*.jpg binary
+*.mp4 binary
+*.exe binary
+*.dll binary
+*.zip binary

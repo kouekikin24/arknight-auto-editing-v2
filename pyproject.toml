@@ -1,0 +1,18 @@
+[project]
+name = "arknight-auto-editing"
+version = "2.0.0"
+description = "明日方舟剪辑工具"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "PySide6-Essentials",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyinstaller",
+]
+
+[project.scripts]
+arknight-auto-editing = "main:main"
