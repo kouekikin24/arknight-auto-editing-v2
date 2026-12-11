@@ -38,6 +38,7 @@ from .probe import (
     _duration_ok,
     _has_audio_stream,
     _video_frame_count,
+    _video_frame_total,
     keyframe_frames,
 )
 
@@ -99,15 +100,14 @@ def _try_copy_export(video_path: str, output_path: str,
     if not keys:
         return False
 
-    # 关键帧探测有 ±1 帧误差
-    def _is_key(idx: int) -> bool:
-        return idx in keys or (idx - 1) in keys or (idx + 1) in keys
-
-    bad = [s for s, _ in ranges if not _is_key(s)]
-    if bad:
-        app_core.info(
-            f"无损直通未命中：{len(bad)}/{len(ranges)} 段起点不是关键帧，改用重编码",
-            "exporter")
+    # 输入 seek 会回退到关键帧，不能把相邻帧当作命中。含 B 帧时包顺序
+    # 不同于显示顺序，按包数在 GOP 内截断也会取错画面，即使帧数完全相同。
+    if any(start not in keys for start, _ in ranges):
+        app_core.info("无损直通未命中：起点未对齐关键帧，改用重编码", "exporter")
+        return False
+    unaligned_ends = {end for _, end in ranges if end not in keys}
+    if unaligned_ends and unaligned_ends != {_video_frame_total(video_path)}:
+        app_core.info("无损直通未命中：终点截断 GOP，改用重编码", "exporter")
         return False
 
     out_dir = os.path.dirname(os.path.abspath(output_path)) or "."
@@ -209,7 +209,7 @@ def _build_filter_cmd(ffmpeg: str, video_path: str, out_path: str, script_path: 
     cmd += ["-i", video_path]
     if silent_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-    cmd += ["-filter_complex_script", script_path, "-map", "[outv]"]
+    cmd += ["-/filter_complex", script_path, "-map", "[outv]"]
     if map_audio:
         cmd += ["-map", "[outa]"]
     cmd += _apply_cpu_threads(
@@ -218,7 +218,9 @@ def _build_filter_cmd(ffmpeg: str, video_path: str, out_path: str, script_path: 
         encode_threads,
     )
     cmd += ["-c:a", "aac"] if map_audio else ["-an"]
-    cmd += ["-progress", "pipe:1", out_path]
+    # concat 的输出帧率可能未定义。传统路径按固定 fps 裁剪音频，显式指定
+    # 对应视频帧率，避免部分 FFmpeg 版本写出末帧不可播放的 MP4。
+    cmd += ["-r:v", str(fps), "-progress", "pipe:1", out_path]
     return cmd
 
 
@@ -376,7 +378,7 @@ def _mux_audio_for_ranges(video_path: str, video_only_path: str,
                    "-nostdin"]
             if base > 0:
                 cmd += ["-ss", f"{base / fps:.6f}"]
-            cmd += ["-i", video_path, "-filter_complex_script", script,
+            cmd += ["-i", video_path, "-/filter_complex", script,
                     "-map", "[outa]", "-c:a", "aac", "-b:a", "192k", part]
             ok, err = _resolve_hook("_run_ffmpeg_progress", _run_ffmpeg_progress, _ORIG_RUN_FFMPEG_PROGRESS, "exporter.common")(cmd, 0, cancel_event=cancel_event,
                                            timeout=7200.0)

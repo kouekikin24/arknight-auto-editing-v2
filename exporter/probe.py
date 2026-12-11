@@ -16,7 +16,7 @@ import cv2
 
 import app_core
 import gpu_caps
-from media_utils import sanitize_cv_total_frames
+from media_utils import sanitize_cv_total_frames, video_file_key
 
 from .common import (
     _AUDIO_CACHE,
@@ -38,14 +38,11 @@ def _ffprobe_path(ffmpeg: str | None) -> str | None:
 
 
 def _has_audio_stream(video_path: str, ffmpeg_path: str | None = None) -> bool:
-    try:
-        key = (f"{os.path.normcase(os.path.abspath(video_path))}|"
-               f"{os.path.getmtime(video_path):.0f}")
-    except OSError:
-        key = os.path.normcase(video_path)
-    with _CACHE_LOCK:
-        if key in _AUDIO_CACHE:
-            return _AUDIO_CACHE[key]
+    identity = video_file_key(video_path)
+    if identity is not None:
+        with _CACHE_LOCK:
+            if identity in _AUDIO_CACHE:
+                return _AUDIO_CACHE[identity]
 
     result = False
     probe_ok = False
@@ -78,9 +75,9 @@ def _has_audio_stream(video_path: str, ffmpeg_path: str | None = None) -> bool:
             result = res.returncode == 0
         except Exception:
             result = False
-    if result or probe_ok:
+    if (result or probe_ok) and identity is not None and video_file_key(video_path) == identity:
         with _CACHE_LOCK:
-            _AUDIO_CACHE[key] = result
+            _AUDIO_CACHE[identity] = result
     return result
 
 
@@ -253,15 +250,14 @@ def keyframe_frames(video_path: str, fps: float,
                     status_cb=None) -> list[int]:
     """关键帧帧号列表（时间戳×fps 折算，CFR 下准确）。
 
-    扫描要读完整个文件的包索引，长片很慢，因此结果按「路径+mtime+大小」
+    扫描要读完整个文件的包索引，长片很慢，因此结果按文件身份、修改时间、大小及折算帧率
     同时缓存在内存和磁盘（重启程序后不必重扫）。
     """
-    try:
-        stat = os.stat(video_path)
-        key = (f"{os.path.normcase(os.path.abspath(video_path))}|"
-               f"{stat.st_mtime:.0f}|{stat.st_size}")
-    except OSError:
-        key = os.path.normcase(video_path)
+    identity = video_file_key(video_path)
+    if identity is None:
+        # 没有可靠的文件身份时，不使用可能过期的定位锚点。
+        return []
+    key = repr((identity, float(fps)))
     with _CACHE_LOCK:
         cached = _KEYFRAME_CACHE.get(key)
     if cached is not None:
@@ -319,6 +315,8 @@ def keyframe_frames(video_path: str, fps: float,
                 f"（全片约 {_video_frame_total(video_path)} 帧），已丢弃，"
                 f"靠后的片段将无法定位锚点", "exporter")
             frames = []
+        if video_file_key(video_path) != identity:
+            return []
         with _CACHE_LOCK:
             _KEYFRAME_CACHE[key] = (time.time(), list(frames))
         if frames:

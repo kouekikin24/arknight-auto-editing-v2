@@ -1020,11 +1020,20 @@ class VideoIOThread(threading.Thread):
                     self._push_output(None, None)
                     continue
 
-                # 2. 步幅
-                s_step     = self.speed_step(self._cur, pp['speed_segs'],
-                                             pp['speedup_1x'], pp['speedup_02'],
-                                             pp['speedup_02_factor'])
-                total_step = preview_step * s_step
+                # 2. 预览倍速按剪辑后帧数推进。跨段后需重新取步幅，裁剪区不占步数。
+                target = self._cur
+                crossed_trim = False
+                for _ in range(preview_step):
+                    target += self.speed_step(target, pp['speed_segs'],
+                                              pp['speedup_1x'], pp['speedup_02'],
+                                              pp['speedup_02_factor'])
+                    if skip_trim:
+                        landed = _jump_pause_merged(target, self._merged_skip_segs,
+                                                    self._merged_skip_starts)
+                        crossed_trim |= landed != target
+                        target = landed
+                    if target >= self.total:
+                        break
 
                 # 3. 读帧
                 prefetched_rgb = None
@@ -1069,24 +1078,14 @@ class VideoIOThread(threading.Thread):
                     frame_dur = duration * self._scope_tick_ms / 1000 * speed_mult
 
                 # 4. 变速 / 预览跳帧
-                skip = total_step - 1
+                skip = target - self._cur
                 if skip > 0:
-                    step4_jumped = False
-                    if skip_trim:
-                        landed = _jump_pause_merged(
-                            self._cur + skip, self._merged_skip_segs, self._merged_skip_starts
-                        )
-                        if landed != self._cur + skip:
-                            step4_jumped = True
-                            if not (self._source_timeline is None and self._jump_via_prefetch(landed, canvas_wh)):
-                                self._grab_n(landed - self._cur)
-                                if self._source_timeline is None:
-                                    self._flush_frame_q()
-                        else:
-                            self._grab_n(skip)
-                    else:
+                    if not (crossed_trim and self._source_timeline is None
+                            and self._jump_via_prefetch(target, canvas_wh)):
                         self._grab_n(skip)
-                    if step4_jumped:
+                        if crossed_trim and self._source_timeline is None:
+                            self._flush_frame_q()
+                    if crossed_trim:
                         if self._source_timeline is None:
                             t0 = time.perf_counter()
                         else:
