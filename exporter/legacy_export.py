@@ -34,13 +34,38 @@ from .common import (
 )
 from .probe import (
     _anchor_for,
-    _count_tolerance,
     _duration_ok,
     _has_audio_stream,
-    _video_frame_count,
     _video_frame_total,
     keyframe_frames,
 )
+
+
+def _publish_video(candidate: str, output_path: str, expected: int, cancel_event,
+                   status_cb=None) -> None:
+    """实际解码临时成品，确认帧数后才替换用户文件。容器声明的帧数不可靠。"""
+    _check_export_cancelled(cancel_event)
+    if status_cb:
+        status_cb("复核成片可解码帧数…")
+    cap = cv2.VideoCapture(candidate)
+    actual = 0
+    last_status = time.monotonic()
+    try:
+        if not cap.isOpened():
+            raise RuntimeError("无法打开临时成品进行帧数校验")
+        while cap.grab():
+            actual += 1
+            _check_export_cancelled(cancel_event)
+            if status_cb and actual % 30 == 0 and time.monotonic() - last_status >= 1:
+                status_cb(f"复核成片可解码帧数 {actual}/{expected}…")
+                last_status = time.monotonic()
+    finally:
+        cap.release()
+    _check_export_cancelled(cancel_event)
+    if actual != expected:
+        raise RuntimeError(f"导出帧数不符：预期 {expected} 帧，实际可解码 {actual} 帧，未写入目标文件")
+    os.replace(candidate, output_path)
+
 
 def _copy_one_range(video_path: str, out_path: str, start: int, end: int,
                     fps: float, ffmpeg: str, timeout: float = 600.0) -> bool:
@@ -142,47 +167,46 @@ def _try_copy_export(video_path: str, output_path: str,
             app_core.warn("无损直通 concat 失败，改用重编码路径", "exporter")
             return False
 
-        # 先做 O(1) 的时长校验，只有存疑时才全解码计数
-        ok_dur, why = _resolve_hook("_duration_ok", _duration_ok, _ORIG_DURATION_OK, "exporter.probe")(video_only, expected, fps, ffmpeg_path=ffmpeg)
-        if not ok_dur:
-            got = _resolve_hook("_video_frame_count", _video_frame_count, _ORIG_VIDEO_FRAME_COUNT, "exporter.probe")(video_only, ffmpeg_path=ffmpeg)
-            if got > 0 and abs(got - expected) <= _count_tolerance(len(ranges)):
-                app_core.info(f"时长校验存疑但帧数正确（{got} vs {expected}），继续", "exporter")
-            else:
-                app_core.warn(f"无损直通{why}，改用重编码路径", "exporter")
-                return False
-
+        candidate = video_only
         if include_audio and _resolve_hook("_has_audio_stream", _has_audio_stream, _ORIG_HAS_AUDIO_STREAM, "exporter.probe")(video_path, ffmpeg_path=ffmpeg):
-            _resolve_hook("_mux_audio_for_ranges", _mux_audio_for_ranges, _ORIG_MUX_AUDIO_FOR_RANGES)(video_path, video_only, output_path, ranges, fps,
+            candidate = os.path.join(tmpdir, "muxed" + (os.path.splitext(output_path)[1] or ".mp4"))
+            _resolve_hook("_mux_audio_for_ranges", _mux_audio_for_ranges, _ORIG_MUX_AUDIO_FOR_RANGES)(video_path, video_only, candidate, ranges, fps,
                                   ffmpeg_path=ffmpeg, cancel_event=cancel_event,
                                   status_cb=status_cb, keyframes=keys)
-        else:
-            _check_export_cancelled(cancel_event)
-            os.replace(video_only, output_path)
+        _publish_video(candidate, output_path, expected, cancel_event, status_cb)
     if progress_cb:
         progress_cb(1.0, expected)
     return True
 
 
+def _audio_filters(ranges: list[tuple[int, int]], fps: float) -> list[str]:
+    # 在分段前补齐短音轨。先 atrim 再 apad 会使已超出音轨的分支完全没有输入。
+    n = len(ranges)
+    duration = max(end for _, end in ranges) / fps
+    split = "".join(f"[src{i}]" for i in range(n))
+    lines = [f"[0:a:0]apad=whole_dur={duration:.9f},asplit={n}{split}"]
+    for i, (start, end) in enumerate(ranges):
+        lines.append(f"[src{i}]atrim=start={start / fps:.9f}:end={end / fps:.9f},"
+                     f"asetpts=PTS-STARTPTS[a{i}]")
+    audio = "".join(f"[a{i}]" for i in range(n))
+    lines.append(f"{audio}concat=n={n}:v=0:a=1[outa]")
+    return lines
+
+
 def _write_filter_script(path: str, ranges: list[tuple[int, int]], fps: float,
-                         has_audio: bool, audio_idx: int = 0,
-                         audio_sink: bool = False) -> None:
+                         has_audio: bool) -> None:
     lines = []
-    labels = []
     for idx, (start, end) in enumerate(ranges):
-        lines.append(f"[0:v]trim=start_frame={start}:end_frame={end},"
+        lines.append(f"[0:v:0]trim=start_frame={start}:end_frame={end},"
                      f"setpts=PTS-STARTPTS[v{idx}]")
-        labels.append(f"[v{idx}]")
-        if has_audio:
-            lines.append(f"[{audio_idx}:a]atrim=start={start / fps:.9f}:end={end / fps:.9f},"
-                         f"asetpts=PTS-STARTPTS[a{idx}]")
-            labels.append(f"[a{idx}]")
-    lines.append("".join(labels) + f"concat=n={len(ranges)}:v=1:a={1 if has_audio else 0}"
-                 + ("[outv][outa]" if has_audio else "[outv]"))
-    if has_audio and audio_sink:
-        # 不要音频也要留在滤镜图里（见 _build_filter_cmd 注释），用 anullsink 吃掉，
-        # 否则 ffmpeg 会报 "Error binding filtergraph inputs/outputs"
-        lines.append("[outa]anullsink")
+
+    # 传统导出按帧号选择画面。拼接后按输出序号重建固定帧率时钟，避免
+    # 源 PTS 空洞导致 -r 补帧，也避免单帧段时长为零导致同时间戳丢帧。
+    n = len(ranges)
+    video = "".join(f"[v{i}]" for i in range(n))
+    lines.append(f"{video}concat=n={n}:v=1:a=0,settb=expr=1/({fps}),setpts=N[outv]")
+    if has_audio:
+        lines.extend(_audio_filters(ranges, fps))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(";\n".join(lines))
 
@@ -190,25 +214,17 @@ def _write_filter_script(path: str, ranges: list[tuple[int, int]], fps: float,
 def _build_filter_cmd(ffmpeg: str, video_path: str, out_path: str, script_path: str,
                       base: int, rel: list[tuple[int, int]], fps: float, quality: int,
                       use_gpu: bool, gpu_encoder: str, preset: str | None, profile,
-                      graph_audio: bool, map_audio: bool, silent_audio: bool,
+                      map_audio: bool,
                       target_bitrate_kbps: int | None = None,
                       encode_threads: int | None = None) -> list[str]:
-    """组装 trim+concat 滤镜命令。
-
-    graph_audio 必须为 True：concat 滤镜在 a=0 且分支较多时只输出极少数帧
-    （实测 100 个单帧分支只出 2 帧）。源没有音频时用 anullsrc 补一路静音，
-    音频是否写进成品由 map_audio 决定。
-    """
-    audio_idx = 1 if silent_audio else 0
-    _write_filter_script(script_path, rel, fps, graph_audio, audio_idx, audio_sink=not map_audio)
+    """组装独立的视频和音频裁剪滤镜。"""
+    _write_filter_script(script_path, rel, fps, map_audio)
 
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
            *_hwaccel_input_args(profile, use_gpu=use_gpu)]
     if base > 0:
         cmd += ["-ss", f"{base / fps:.6f}"]
     cmd += ["-i", video_path]
-    if silent_audio:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
     cmd += ["-/filter_complex", script_path, "-map", "[outv]"]
     if map_audio:
         cmd += ["-map", "[outa]"]
@@ -218,9 +234,11 @@ def _build_filter_cmd(ffmpeg: str, video_path: str, out_path: str, script_path: 
         encode_threads,
     )
     cmd += ["-c:a", "aac"] if map_audio else ["-an"]
-    # concat 的输出帧率可能未定义。传统路径按固定 fps 裁剪音频，显式指定
-    # 对应视频帧率，避免部分 FFmpeg 版本写出末帧不可播放的 MP4。
-    cmd += ["-r:v", str(fps), "-progress", "pipe:1", out_path]
+    # 禁止输出同步器补帧或丢帧。保留编码器给出的 PTS/DTS 并显式写包时长，
+    # 避免 FFmpeg 7.1 的 MP4 末帧时长为零，导致实际解码比报告少一帧。
+    cmd += ["-fps_mode:v", "passthrough", "-enc_time_base:v", "filter",
+            "-bsf:v", f"setts=pts=PTS:dts=DTS:duration=round(1/({fps}*TB))",
+            "-progress", "pipe:1", out_path]
     return cmd
 
 
@@ -232,12 +250,8 @@ def _run_filter_export(ffmpeg: str, video_path: str, output_path: str, base: int
                        ratio_base: float = 0.02, ratio_span: float = 0.96,
                        target_bitrate_kbps: int | None = None,
                        encode_threads: int | None = None) -> bool:
-    """跑一次 trim+concat 滤镜导出；base>0 时先 seek 到该帧再解。
-
-    has_audio 只表示「音频要不要写进成品」，滤镜图始终带音频分支。
-    """
+    """跑一次 trim+concat 滤镜导出。base>0 时先定位到该帧。"""
     total_frames = sum(e - s for s, e in rel_ranges)
-    src_audio = _resolve_hook("_has_audio_stream", _has_audio_stream, _ORIG_HAS_AUDIO_STREAM, "exporter.probe")(video_path, ffmpeg_path=ffmpeg)
     out_dir = os.path.dirname(os.path.abspath(output_path)) or "."
     ext = os.path.splitext(output_path)[1] or ".mp4"
     with tempfile.TemporaryDirectory(prefix="aae_flt_", dir=out_dir, ignore_cleanup_errors=True) as tmpdir:
@@ -248,9 +262,7 @@ def _run_filter_export(ffmpeg: str, video_path: str, output_path: str, base: int
             build_kw["encode_threads"] = encode_threads
         cmd = _resolve_hook("_build_filter_cmd", _build_filter_cmd, _ORIG_BUILD_FILTER_CMD)(ffmpeg, video_path, tmp_out, filter_file, base,
                                 rel_ranges, fps, quality, use_gpu, gpu_encoder,
-                                preset, profile, graph_audio=True,
-                                map_audio=bool(has_audio) and src_audio,
-                                silent_audio=not src_audio,
+                                preset, profile, map_audio=has_audio,
                                 **build_kw)
 
         ok, err = _resolve_hook("_run_ffmpeg_progress", _run_ffmpeg_progress, _ORIG_RUN_FFMPEG_PROGRESS, "exporter.common")(
@@ -315,20 +327,15 @@ def _export_ranges_with_ffmpeg_filters(
                                       progress_cb, preset, cancel_event, profile,
                                       ratio_base, ratio_span,
                                       **run_kw):
-                return False
-            if base == 0:
-                _check_export_cancelled(cancel_event)
-                os.replace(cand, output_path)
-                return True
-            ok_dur, why = _resolve_hook("_duration_ok", _duration_ok, _ORIG_DURATION_OK, "exporter.probe")(cand, total_frames, fps, ffmpeg_path=ffmpeg)
-            if ok_dur:
-                _check_export_cancelled(cancel_event)
-                os.replace(cand, output_path)
-                return True
-            app_core.warn(f"定位导出{why}，改用从头解码重试", "exporter")
-            if os.path.isfile(cand):
-                with contextlib.suppress(OSError):
-                    os.remove(cand)
+                # 定位点可能已越过音轨末尾，apad 没有输入。重试从头解码。
+                continue
+            if base:
+                ok_dur, why = _resolve_hook("_duration_ok", _duration_ok, _ORIG_DURATION_OK, "exporter.probe")(cand, total_frames, fps, ffmpeg_path=ffmpeg)
+                if not ok_dur:
+                    app_core.warn(f"定位导出{why}，改用从头解码重试", "exporter")
+                    continue
+            _publish_video(cand, output_path, total_frames, cancel_event, status_cb)
+            return True
     return False
 
 
@@ -364,12 +371,7 @@ def _mux_audio_for_ranges(video_path: str, video_only_path: str,
             base = _anchor_for(group[0][0], fps, keyframes) if keyframes else 0
             rel = [(s - base, e - base) for s, e in group]
             script = os.path.join(tmpdir, f"a{gi:03d}.txt")
-            lines, labels = [], []
-            for i, (s, e) in enumerate(rel):
-                lines.append(f"[0:a]atrim=start={s / fps:.9f}:end={e / fps:.9f},"
-                             f"asetpts=PTS-STARTPTS[a{i}]")
-                labels.append(f"[a{i}]")
-            lines.append("".join(labels) + f"concat=n={len(rel)}:v=0:a=1[outa]")
+            lines = _audio_filters(rel, fps)
             with open(script, "w", encoding="utf-8") as fh:
                 fh.write(";\n".join(lines))
 
@@ -612,10 +614,7 @@ def _export_per_frame(video_path: str, output_path: str, to_del: np.ndarray,
         if mux_audio:
             _resolve_hook("_mux_audio_for_ranges", _mux_audio_for_ranges, _ORIG_MUX_AUDIO_FOR_RANGES)(video_path, video_only, candidate, ranges, fps,
                                   ffmpeg_path=ffmpeg_bin, cancel_event=cancel_event)
-            _check_export_cancelled(cancel_event)
-            os.replace(candidate, output_path)
-        else:
-            os.replace(video_only, output_path)
+        _publish_video(candidate if mux_audio else video_only, output_path, written, cancel_event)
         _fill_report(report, mode="per_frame", encoder=enc_label, workers=1,
                      ffmpeg_used=bool(ffmpeg_bin),
                      audio_preserved=mux_audio, source_has_audio=src_audio,
@@ -680,8 +679,7 @@ def _export_chunks_parallel(video_path: str, output_path: str,
             filter_file = os.path.join(tmpdir, f"f{ci:03d}.txt")
             cmd = _resolve_hook("_build_filter_cmd", _build_filter_cmd, _ORIG_BUILD_FILTER_CMD)(ffmpeg, video_path, parts[ci], filter_file, base,
                                     rel, fps, quality, use_gpu, gpu_encoder, preset,
-                                    profile, graph_audio=True, map_audio=has_audio,
-                                    silent_audio=not src_audio,
+                                    profile, map_audio=has_audio,
                                     target_bitrate_kbps=target_bitrate_kbps)
 
             chunk_total = sum(e - s for s, e in rel)
@@ -717,21 +715,7 @@ def _export_chunks_parallel(video_path: str, output_path: str,
         if not _concat_parts(parts, video_only, ffmpeg, tmpdir):
             app_core.warn("分块 concat 失败，回退单遍滤镜", "exporter")
             return False
-        ok_dur, why = _resolve_hook("_duration_ok", _duration_ok, _ORIG_DURATION_OK, "exporter.probe")(video_only, expected, fps, tolerance_frames=1.5, ffmpeg_path=ffmpeg)
-        if not ok_dur:
-            got = _resolve_hook("_video_frame_count", _video_frame_count, _ORIG_VIDEO_FRAME_COUNT, "exporter.probe")(video_only, ffmpeg_path=ffmpeg)
-            if got > 0 and abs(got - expected) <= _count_tolerance(len(ranges)):
-                app_core.info(f"时长校验存疑但帧数正确（{got} vs {expected}），继续", "exporter")
-            else:
-                app_core.warn(f"分块导出{why}，回退单遍滤镜", "exporter")
-                return False
-
-        # 每块已经带了音频，合好的文件就是成品；这里绝不能再用整段音频滤镜
-        # 重新剪音频：那会让每个音频帧都过一遍全部区间分支（几千个 atrim）。
-        if status_cb:
-            status_cb("写入文件…")
-        _check_export_cancelled(cancel_event)
-        os.replace(video_only, output_path)
+        _publish_video(video_only, output_path, expected, cancel_event, status_cb)
     _fill_report(report, mode="chunks", encoder=enc, workers=concurrency,
                  ffmpeg_used=True,
                  audio_preserved=has_audio, source_has_audio=src_audio,
@@ -748,5 +732,4 @@ _ORIG_MUX_AUDIO_FOR_RANGES = _mux_audio_for_ranges
 _ORIG_RESOLVE_TARGET_BITRATE_KBPS = _resolve_target_bitrate_kbps
 _ORIG_RUN_FFMPEG_PROGRESS = _run_ffmpeg_progress
 _ORIG_RUN_FILTER_EXPORT = _run_filter_export
-_ORIG_VIDEO_FRAME_COUNT = _video_frame_count
 _ORIG_KEYFRAME_FRAMES = keyframe_frames
