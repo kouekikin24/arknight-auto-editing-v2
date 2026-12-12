@@ -6,7 +6,6 @@ import bisect
 import contextlib
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import threading
@@ -16,7 +15,7 @@ import cv2
 
 import app_core
 import gpu_caps
-from media_utils import sanitize_cv_total_frames
+from media_utils import sanitize_cv_total_frames, video_file_key
 
 from .common import (
     _AUDIO_CACHE,
@@ -38,14 +37,11 @@ def _ffprobe_path(ffmpeg: str | None) -> str | None:
 
 
 def _has_audio_stream(video_path: str, ffmpeg_path: str | None = None) -> bool:
-    try:
-        key = (f"{os.path.normcase(os.path.abspath(video_path))}|"
-               f"{os.path.getmtime(video_path):.0f}")
-    except OSError:
-        key = os.path.normcase(video_path)
-    with _CACHE_LOCK:
-        if key in _AUDIO_CACHE:
-            return _AUDIO_CACHE[key]
+    identity = video_file_key(video_path)
+    if identity is not None:
+        with _CACHE_LOCK:
+            if identity in _AUDIO_CACHE:
+                return _AUDIO_CACHE[identity]
 
     result = False
     probe_ok = False
@@ -78,9 +74,9 @@ def _has_audio_stream(video_path: str, ffmpeg_path: str | None = None) -> bool:
             result = res.returncode == 0
         except Exception:
             result = False
-    if result or probe_ok:
+    if (result or probe_ok) and identity is not None and video_file_key(video_path) == identity:
         with _CACHE_LOCK:
-            _AUDIO_CACHE[key] = result
+            _AUDIO_CACHE[identity] = result
     return result
 
 
@@ -150,73 +146,9 @@ def _count_tolerance(n_ranges: int) -> int:
     return max(2, min(16, n_ranges))
 
 
-def _mp4_keyframes(path: str) -> list[int] | None:
-    """从 MP4/MOV 容器的 stss 索引直接读关键帧帧号（0 基）。
-
-    只读 moov 里的小索引表，不开解码器、不扫全片，长片也是毫秒级；
-    ffprobe 的 -skip_frame nokey 需要读完整个文件的包，既慢又可能中途出错
-    只拿到前半段（实测 56 分钟素材只扫到前 17 分钟，导致靠后的分块拿不到
-    锚点、只能从第 0 帧开始解码）。读不到就返回 None，调用方回退 ffprobe。
-    """
-    if not path.lower().endswith(('.mp4', '.mov', '.m4v', '.m4a')):
-        return None
-    containers = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'edts', b'dinf',
-                  b'udta', b'meta', b'ilst'}
-
-    def find(fh, start: int, end: int, want: bytes, depth: int = 0) -> list:
-        out = []
-        fh.seek(start)
-        while fh.tell() + 8 <= end:
-            pos = fh.tell()
-            head = fh.read(8)
-            if len(head) < 8:
-                break
-            size, typ = struct.unpack('>I4s', head)
-            if size == 1:
-                size = struct.unpack('>Q', fh.read(8))[0]
-            if size == 0:
-                size = end - pos
-            if size < 8 or pos + size > end:
-                break
-            if typ == want:
-                out.append((pos, size))
-            if typ in containers and depth < 8:
-                inner = pos + (12 if typ == b'meta' else 8)
-                out.extend(find(fh, inner, pos + size, want, depth + 1))
-            fh.seek(pos + size)
-        return out
-
-    try:
-        with open(path, 'rb') as fh:
-            total = os.fstat(fh.fileno()).st_size
-            moovs = find(fh, 0, total, b'moov')
-            for moov_at, moov_size in moovs:
-                for trak_at, trak_size in find(fh, moov_at + 8, moov_at + moov_size,
-                                               b'trak'):
-                    hdlrs = find(fh, trak_at + 8, trak_at + trak_size, b'hdlr')
-                    is_video = False
-                    for hp, _hs in hdlrs:
-                        fh.seek(hp + 16)
-                        if fh.read(4) == b'vide':
-                            is_video = True
-                            break
-                    if not is_video:
-                        continue
-                    stss = find(fh, trak_at + 8, trak_at + trak_size, b'stss')
-                    if not stss:
-                        continue
-                    fh.seek(stss[0][0] + 12)          # box: size+type+version/flags+count
-                    data = fh.read(4)
-                    if len(data) < 4:
-                        continue
-                    count = struct.unpack('>I', data)[0]
-                    if count <= 0 or count > 5_000_000:
-                        continue
-                    nums = struct.unpack('>%dI' % count, fh.read(4 * count))
-                    return [int(x) - 1 for x in nums]
-    except Exception as exc:
-        app_core.warn(f"读取 MP4 关键帧索引失败，回退 ffprobe: {exc}", "exporter")
-    return None
+def _mp4_keyframes(path: str, fps: float) -> list[int] | None:
+    from .exact_keyframes import _mp4_index
+    return _mp4_index(path, timescale=None, cancel_event=None, legacy_fps=fps)
 
 
 def _video_frame_total(path: str) -> int:
@@ -251,17 +183,12 @@ def _index_partial(frames, video_path: str, fps: float = 0.0,
 def keyframe_frames(video_path: str, fps: float,
                     ffmpeg_path: str | None = None,
                     status_cb=None) -> list[int]:
-    """关键帧帧号列表（时间戳×fps 折算，CFR 下准确）。
-
-    扫描要读完整个文件的包索引，长片很慢，因此结果按「路径+mtime+大小」
-    同时缓存在内存和磁盘（重启程序后不必重扫）。
-    """
-    try:
-        stat = os.stat(video_path)
-        key = (f"{os.path.normcase(os.path.abspath(video_path))}|"
-               f"{stat.st_mtime:.0f}|{stat.st_size}")
-    except OSError:
-        key = os.path.normcase(video_path)
+    """仅缓存已验证的显示帧锚点。无法确认时不使用平均帧率估算帧号。"""
+    identity = video_file_key(video_path)
+    if identity is None:
+        # 没有可靠的文件身份时，不使用可能过期的定位锚点。
+        return []
+    key = repr(("display-cfr-v1", identity, float(fps)))
     with _CACHE_LOCK:
         cached = _KEYFRAME_CACHE.get(key)
     if cached is not None:
@@ -289,36 +216,11 @@ def keyframe_frames(video_path: str, fps: float,
 
         if status_cb:
             status_cb("扫描关键帧（长片较慢，只做一次并会记住）…")
-        frames: list[int] = _mp4_keyframes(video_path) or []
-        probe = None
-        if not frames:
-            probe = _resolve_hook("_ffprobe_path", _ffprobe_path, _ORIG_FFPROBE_PATH)(
-                gpu_caps.resolve_ffmpeg_path(ffmpeg_path) if ffmpeg_path else None)
-        if probe and fps > 0:
-            try:
-                res = subprocess.run(
-                    [probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
-                     "-show_entries", "frame=best_effort_timestamp_time",
-                     "-of", "csv=p=0", video_path],
-                    check=False, capture_output=True, text=True, timeout=3600,
-                    creationflags=_NO_WINDOW)
-                for line in (res.stdout or "").splitlines():
-                    line = line.strip().rstrip(",")
-                    if not line:
-                        continue
-                    try:
-                        frames.append(int(round(float(line) * fps)))
-                    except ValueError:
-                        continue
-            except Exception as exc:
-                app_core.warn(f"关键帧探测失败，无损直通不可用: {exc}", "exporter")
-                frames = []
-        if _index_partial(frames, video_path, fps, ffmpeg_path=ffmpeg_path):
-            app_core.warn(
-                f"关键帧索引只覆盖到第 {frames[-1] if frames else 0} 帧"
-                f"（全片约 {_video_frame_total(video_path)} 帧），已丢弃，"
-                f"靠后的片段将无法定位锚点", "exporter")
+        frames = _mp4_keyframes(video_path, fps) or []
+        if frames and _index_partial(frames, video_path, fps, ffmpeg_path=ffmpeg_path):
             frames = []
+        if video_file_key(video_path) != identity:
+            return []
         with _CACHE_LOCK:
             _KEYFRAME_CACHE[key] = (time.time(), list(frames))
         if frames:

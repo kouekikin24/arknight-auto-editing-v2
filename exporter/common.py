@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 import gpu_caps
+from media_utils import VideoFileKey
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -34,7 +35,7 @@ _KEYFRAME_CACHE: dict[str, tuple[float, list[int]]] = {}
 _KEYFRAME_LOCKS: dict[str, threading.Lock] = {}
 
 
-_AUDIO_CACHE: dict[str, bool] = {}
+_AUDIO_CACHE: dict[VideoFileKey, bool] = {}
 
 
 _CACHE_LOCK = threading.Lock()
@@ -167,6 +168,13 @@ def _run_ffmpeg_progress(cmd: list[str], total_frames: int,
             if proc.stdout:
                 proc.stdout.close()
     if rc != 0:
+        # 老版 FFmpeg 不支持从文件读取选项值。仅在参数解析失败时回退一次，
+        # 编码失败、取消或超时不能重跑。
+        if "-/filter_complex" in cmd and "Unrecognized option '/filter_complex'" in err:
+            legacy = cmd.copy()
+            legacy[legacy.index("-/filter_complex")] = "-filter_complex_script"
+            return _run_ffmpeg_progress(legacy, total_frames, progress_cb, cancel_event,
+                                        ratio_base, ratio_span, done_offset, timeout)
         return False, err[:1200] if err else f"ffmpeg 退出码 {rc}"
     return True, err
 

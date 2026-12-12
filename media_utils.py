@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 import math
+import os
+import stat
 import struct
 import threading
 
 
 _MAX_CV_FPS = 1000.0
 _MAX_CV_TOTAL_FRAMES = 10_000_000_000
+
+VideoFileKey = tuple[str, int, int, int, int]
+
+
+def video_file_key(path: str) -> VideoFileKey | None:
+    """绑定路径、文件身份及内容元数据，供预览和导出缓存复用。"""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not st.st_ino:
+        return None
+    return (os.path.normcase(os.path.abspath(path)), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def sanitize_cv_fps(raw, default: float = 30.0, *, max_fps: float = _MAX_CV_FPS) -> float:

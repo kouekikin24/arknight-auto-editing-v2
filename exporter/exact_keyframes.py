@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import math
 import os
 import struct
 import subprocess
@@ -26,6 +27,12 @@ _NO_TIMESTAMP = -(1 << 63)
 
 def _mp4_exact_keyframe_pts(video_path: str, timescale: int, cancel_event) -> list[int] | None:
     """Fail-Closed MP4/MOV/M4V moov/stss keyframe PTS extractor converted to target timescale."""
+    return _mp4_index(video_path, timescale, cancel_event)
+
+
+def _mp4_index(video_path: str, timescale: int | None, cancel_event, *,
+               legacy_fps: float | None = None) -> list[int] | None:
+    """精确路径返回时钟刻度；传统路径只接受已核实的 CFR 显示帧号。"""
     if not video_path.lower().endswith(('.mp4', '.mov', '.m4v')):
         return None
     try:
@@ -239,6 +246,20 @@ def _mp4_exact_keyframe_pts(video_path: str, timescale: int, cancel_event) -> li
         if kcnt <= 0 or kcnt > _EXACT_MAX_SAMPLES or 8 + kcnt * 4 > ke - ks:
             return None
         samples = struct.unpack_from(f'>{kcnt}I', mv, ks + 8)
+        if legacy_fps is not None:
+            # stss 以解码顺序编号。只有显示时钟为从零开始的等间隔序列，
+            # 且每个关键帧的显示序号都与样本序号相同时，才可用帧号 / fps 定位。
+            step = dur_list[0]
+            if step <= 0 or not math.isclose(legacy_fps, media_scale / step, rel_tol=1e-10):
+                return None
+            display = sorted(pts_list) if ctts_list else pts_list
+            if any(pts - med_t != i * step for i, pts in enumerate(display)):
+                return None
+            if any(not 1 <= k <= total_samples or pts_list[k - 1] - med_t != (k - 1) * step
+                   for k in samples):
+                return None
+            return sorted({k - 1 for k in samples})
+        assert timescale is not None
         same_scale = (timescale == media_scale)
         out: list[int] = []
         for s_num in samples:

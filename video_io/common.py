@@ -5,8 +5,6 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from math import isfinite
-import os
-import stat
 import subprocess
 import sys
 
@@ -14,24 +12,10 @@ import cv2
 import numpy as np
 
 from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X
+from media_utils import VideoFileKey, video_file_key
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _NO_TIMESTAMP = -(1 << 63)
-
-VideoFileKey = tuple[str, int, int, int, int]
-
-
-def video_file_key(path: str) -> VideoFileKey | None:
-    """绑定路径、文件身份及内容元数据，供时钟缓存和预览索引复用。"""
-    if not path:
-        return None
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or not st.st_ino:
-        return None
-    return (os.path.normcase(os.path.abspath(path)), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 # ---------- 命令类型常量（导出供外部使用）----------
 CMD_SEEK        = 'seek'         # 精确 seek，播放时应用裁剪区跳过
@@ -189,10 +173,12 @@ def _speed_step(cur: int, speed_segs: list,
                 speedup_1x: bool, speedup_02: bool, factor_02: int) -> int:
     for s, e, t in speed_segs:
         if s <= cur <= e:
+            # 导出在每个变速段重新计数。尾部不足一个步幅时也要保留下段首帧。
+            remaining = e + 1 - cur
             if t == FRAME_TYPE_1X and speedup_1x:
-                return 2
+                return min(2, remaining)
             if t == FRAME_TYPE_0_2X and speedup_02:
-                return max(2, factor_02)
+                return min(max(1, factor_02), remaining)
     return 1
 
 

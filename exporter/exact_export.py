@@ -294,7 +294,7 @@ def _export_exact_parallel(
             if anchor_pts is not None:
                 ss_sec = max(0.0, float(Fraction(anchor_pts, clock.timescale)) - start_sec)
                 cmd += ['-ss', f'{ss_sec:.6f}']
-            cmd += ['-i', video_path, '-filter_complex_script', script, '-map', '[outv]', '-an',
+            cmd += ['-i', video_path, '-/filter_complex', script, '-map', '[outv]', '-an',
                     *chunk_encode_args, '-bf:v', '0', '-fps_mode:v', 'passthrough',
                     '-enc_time_base:v', f'1/{scale}', '-/bsf:v', timing,
                     *mp4_args, '-progress', 'pipe:1', parts[ci]]
@@ -468,7 +468,7 @@ def _export_exact_seek_single(
         cmd = [
             *base_cmd, '-err_detect', 'explode', *in_threads,
             '-ss', f'{ss_sec:.6f}', '-i', video_path,
-            '-filter_complex_script', script, '-map', '[outv]', '-an', *encode_args,
+            '-/filter_complex', script, '-map', '[outv]', '-an', *encode_args,
             '-bf:v', '0', '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
             '-/bsf:v', timing, *mp4_args, '-progress', 'pipe:1', video_only,
         ]
@@ -618,7 +618,7 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
                 else []
             )
             cmd = [*base_cmd, '-err_detect', 'explode', *in_threads, '-i', video_path,
-                   '-filter_complex_script', script, '-map', '[outv]', '-an', *encode_args,
+                   '-/filter_complex', script, '-map', '[outv]', '-an', *encode_args,
                    '-bf:v', '0', '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
                    '-/bsf:v', timing, *mp4_args, '-progress', 'pipe:1', video_only]
             _check_export_cancelled(cancel_event)
