@@ -7,6 +7,12 @@ from collections import OrderedDict
 import math
 from typing import Any, Iterable
 
+from media_utils import (
+    preview_end_seconds,
+    relative_pts_seconds as _rel_pts_seconds,
+    resolve_time_base_ratio as _resolve_time_base_ratio,
+)
+
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
@@ -89,53 +95,30 @@ _THUMB_COUNT = 16
 _THUMB_VIEWPORT_MAX = 24
 _THUMB_CACHE_MAX = 128
 _THUMB_VIEWPORT_DEBOUNCE_MS = 180
-_TRACK_TOP_Y = 16
-_TRACK_HEADER_H = 15
-_TRACK_FILM_Y1 = _TRACK_TOP_Y + _TRACK_HEADER_H
-_TRACK_FILM_Y2 = TL_HEIGHT - 12
-_TRACK_FOOTER_Y1 = _TRACK_FILM_Y2
-_TRACK_FOOTER_Y2 = TL_HEIGHT - 2
-_BASE_HEADER_DARK = QColor("#024C51")
-_BASE_HEADER_LIGHT = QColor("#074E54")
+_TRACK_TOP_Y = _PAUSE_BAND_Y1
+_TRACK_FILM_Y1 = _PAUSE_BAND_Y1
+_TRACK_FILM_Y2 = _PAUSE_BAND_Y2
+_TRACK_WAVE_Y1 = _SPEED_BAND_Y1
+_TRACK_WAVE_Y2 = _SPEED_BAND_Y2
 _BASE_TRACK_FILL = QColor("#08292C")
-_BASE_FOOTER_DARK = QColor("#055457")
-_BASE_FOOTER_LIGHT = QColor("#0C686F")
 _BASE_BORDER_COLOR = QColor("#0E6E75")
-_BASE_HEADER_DIV = QColor("#117C84")
 _BASE_SLOT_SEP = QColor(14, 110, 117, 96)
+_BASE_PILL_BG = QColor(2, 58, 63, 214)
+_BASE_PILL_BORDER = QColor(17, 124, 132, 160)
 _BASE_TITLE_COLOR = QColor("#D8F5F7")
 _BASE_TRACK_HINT = QColor("#8BC9CD")
+_WAVE_BG_DARK = QColor("#0A2530")
+_WAVE_BG_LIGHT = QColor("#0C2B38")
+_WAVE_BORDER_DARK = QColor("#16556B")
+_WAVE_BORDER_LIGHT = QColor("#1B6680")
+_WAVE_BASELINE_COLOR = QColor(76, 194, 255, 58)
+_WAVE_BAR_COLOR = QColor("#38BDF8")
+_WAVE_POLY_FILL = QColor(56, 189, 248, 125)
+_WAVE_BADGE_BG = QColor(10, 37, 48, 200)
+_WAVE_BADGE_FG = QColor("#7DD3FC")
+_WAVE_MUTED_FG = QColor("#7E9AA8")
 _COARSE_GUIDE_COLOR = QColor(255, 255, 255, 22)
 _COARSE_TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
-
-
-def _resolve_time_base_ratio(tb: Any) -> tuple[bool, int, int, float] | None:
-    """解析 time_base（兼容 Fraction/有理数与 float）；无效时返回 None。"""
-    if tb is None or isinstance(tb, bool):
-        return None
-    num = getattr(tb, "numerator", None)
-    den = getattr(tb, "denominator", None)
-    if num is not None and den is not None:
-        if isinstance(num, bool) or isinstance(den, bool):
-            return None
-        try:
-            n_int = int(num)
-            d_int = int(den)
-            if n_int <= 0 or d_int <= 0:
-                return None
-            tb_ratio_f = float(n_int) / float(d_int)
-        except (OverflowError, TypeError, ValueError):
-            return None
-        if not math.isfinite(tb_ratio_f):
-            return None
-        return (True, n_int, d_int, tb_ratio_f)
-    try:
-        tb_float = float(tb)
-    except (OverflowError, TypeError, ValueError):
-        return None
-    if not math.isfinite(tb_float) or tb_float <= 0.0:
-        return None
-    return (False, 1, 1, tb_float)
 
 
 def _resolve_preview_pts(pts_idx: Any) -> tuple[Any, float] | None:
@@ -164,30 +147,6 @@ def _safe_fps(fps: Any) -> float:
     except (TypeError, ValueError, OverflowError):
         return 30.0
     return val if math.isfinite(val) and val > 0.0 else 30.0
-
-
-def _rel_pts_seconds(
-    pts: Any,
-    idx: int,
-    *,
-    tb_info: tuple[bool, int, int, float] | None = None,
-    tb_ms: float = 0.0,
-) -> float | None:
-    """计算相对 pts[0] 的非负有限秒数；非有限、溢出或超界时返回 None。"""
-    try:
-        delta = int(pts[idx]) - int(pts[0])
-        if tb_info is not None:
-            has_ratio, num, den, tb_float = tb_info
-            sec = float(delta * num) / float(den) if has_ratio else float(delta) * tb_float
-        elif tb_ms > 0.0:
-            sec = float(delta) * tb_ms / 1000.0
-        else:
-            return None
-    except (OverflowError, TypeError, ValueError):
-        return None
-    if not math.isfinite(sec) or not (0.0 <= sec <= 1e9):
-        return None
-    return sec
 
 
 class TimelineCanvas(QWidget):
@@ -229,7 +188,9 @@ class TimelineCanvas(QWidget):
         self._thumb_anchor_slots: dict[int, int] = {}
         self._thumb_pinned: set[int] = set()
         self._thumb_user_interacted: bool = False
+        self._thumb_vfr_refetch_pending: bool = False
         self._video_label: str = ""
+        self._waveform: Any = None
         self._thumb_req_timer = QTimer(self)
         self._thumb_req_timer.setSingleShot(True)
         self._thumb_req_timer.setInterval(_THUMB_VIEWPORT_DEBOUNCE_MS)
@@ -313,7 +274,15 @@ class TimelineCanvas(QWidget):
         if self.total_frames <= 0 or self.fps <= 0.0:
             return 0.0
         dur_s: float | None = None
-        if self.source_timeline is None:
+        clock = self.source_timeline
+        if clock is not None:
+            pts = getattr(clock, "pts", None)
+            tb_info = _resolve_time_base_ratio(getattr(clock, "time_base", None))
+            if pts is not None and tb_info is not None and len(pts) > 0:
+                dur_s = _rel_pts_seconds(pts, min(len(pts) - 1, self.total_frames - 1), tb_info=tb_info)
+                if dur_s is not None and len(pts) < self.total_frames:
+                    dur_s += float(self.total_frames - len(pts)) / self.fps
+        else:
             resolved = _resolve_preview_pts(self.preview_pts_index)
             if resolved is not None:
                 pts, tb_ms = resolved
@@ -325,11 +294,114 @@ class TimelineCanvas(QWidget):
             dur_s = max(0.0, float(self.total_frames) / self.fps)
         return dur_s
 
+    def _frame_to_sec(self, frame_idx: int) -> float | None:
+        if self.total_frames <= 0 or self.fps <= 0.0:
+            return None
+        f_idx = min(self.total_frames - 1, max(0, int(frame_idx)))
+        clock = self.source_timeline
+        if clock is not None:
+            pts = getattr(clock, "pts", None)
+            tb_info = _resolve_time_base_ratio(getattr(clock, "time_base", None))
+            if pts is not None and tb_info is not None and len(pts) > 0:
+                n_pts = len(pts)
+                if f_idx < n_pts:
+                    sec = _rel_pts_seconds(pts, f_idx, tb_info=tb_info)
+                    if sec is not None:
+                        return sec
+                else:
+                    last_sec = _rel_pts_seconds(pts, n_pts - 1, tb_info=tb_info)
+                    if last_sec is not None:
+                        return last_sec + float(f_idx - (n_pts - 1)) / self.fps
+        else:
+            resolved = _resolve_preview_pts(self.preview_pts_index)
+            if resolved is not None:
+                pts, tb_ms = resolved
+                n_pts = len(pts)
+                if f_idx < n_pts:
+                    sec = _rel_pts_seconds(pts, f_idx, tb_ms=tb_ms)
+                    if sec is not None:
+                        return sec
+                else:
+                    last_sec = _rel_pts_seconds(pts, n_pts - 1, tb_ms=tb_ms)
+                    if last_sec is not None:
+                        return last_sec + float(f_idx - (n_pts - 1)) / self.fps
+        return None
+
+    def _is_vfr_pts_nonlinear(self) -> bool:
+        if self.total_frames < 4 or self.fps <= 0.0:
+            return False
+        if self.source_timeline is None and _resolve_preview_pts(self.preview_pts_index) is None:
+            return False
+        total_dur_s = self._base_duration_sec()
+        if total_dur_s <= 0.0:
+            return False
+        n_samples = min(16, self.total_frames - 1)
+        thresh_s = max(0.25, total_dur_s * 0.03)
+        for i in range(1, n_samples):
+            f_idx = int(round(i * (self.total_frames - 1) / float(n_samples)))
+            pts_s = self._frame_to_sec(f_idx)
+            if pts_s is None:
+                continue
+            lin_s = (float(f_idx) / float(max(1, self.total_frames - 1))) * total_dur_s
+            if abs(pts_s - lin_s) > thresh_s:
+                return True
+        return False
+
     def _x_to_sec(self, x: float, canvas_w: int, total_dur_s: float) -> float:
         if canvas_w <= 0 or total_dur_s <= 0.0:
             return 0.0
+        if self.total_frames > 0:
+            f_idx = min(self.total_frames - 1, max(0, self._x2f(x, canvas_w)))
+            pts_sec = self._frame_to_sec(f_idx)
+            if pts_sec is not None:
+                return max(0.0, min(pts_sec, total_dur_s))
         ratio = self.scroll_offset + (x / float(canvas_w)) / max(1.0, float(self.zoom_level))
         return max(0.0, min(ratio, 1.0)) * total_dur_s
+
+    def _sec_to_x(self, sec_val: float, canvas_w: int, total_dur_s: float) -> float:
+        if canvas_w <= 0 or total_dur_s <= 0.0 or self.total_frames <= 0:
+            return self._f2x(0.0, canvas_w)
+        if sec_val <= 0.0:
+            return self._f2x(0.0, canvas_w)
+        pts = None
+        tb_info = None
+        tb_ms = 0.0
+        clock = self.source_timeline
+        if clock is not None:
+            pts = getattr(clock, "pts", None)
+            tb_info = _resolve_time_base_ratio(getattr(clock, "time_base", None))
+            if pts is None or tb_info is None or len(pts) == 0:
+                pts = None
+                tb_info = None
+        else:
+            parsed = _resolve_preview_pts(self.preview_pts_index)
+            if parsed is not None:
+                pts, tb_ms = parsed
+        if pts is not None and len(pts) > 1:
+            n_pts = len(pts)
+            last_s = _rel_pts_seconds(pts, n_pts - 1, tb_info=tb_info, tb_ms=tb_ms)
+            if last_s is not None and last_s > 0.0:
+                if sec_val >= last_s:
+                    tail = total_dur_s - last_s if n_pts == self.total_frames else 0.0
+                    step = tail if tail > 0.0 else 1.0 / self.fps
+                    f_est = float(n_pts - 1) + (sec_val - last_s) / step
+                    return self._f2x(f_est, canvas_w)
+                lo, hi = 0, n_pts - 1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    ms = _rel_pts_seconds(pts, mid, tb_info=tb_info, tb_ms=tb_ms)
+                    if (ms if ms is not None else float(mid) / self.fps) < sec_val:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                if lo > 0:
+                    t0 = _rel_pts_seconds(pts, lo - 1, tb_info=tb_info, tb_ms=tb_ms)
+                    t1 = _rel_pts_seconds(pts, lo, tb_info=tb_info, tb_ms=tb_ms)
+                    if t0 is not None and t1 is not None and t1 > t0:
+                        frac = max(0.0, min(1.0, (sec_val - t0) / (t1 - t0)))
+                        return self._f2x(float(lo - 1) + frac, canvas_w)
+                return self._f2x(float(lo), canvas_w)
+        return self._f2x((sec_val / total_dur_s) * float(self.total_frames), canvas_w)
 
     def _nearest_thumbnail(self, ts_ms: int) -> tuple[QImage | None, int]:
         keys = self._thumb_keys
@@ -424,6 +496,20 @@ class TimelineCanvas(QWidget):
         self._thumb_anchor_slots.clear()
         self._thumb_pinned.clear()
         self._thumb_user_interacted = False
+        self._thumb_vfr_refetch_pending = False
+        if had and self._is_unanalyzed():
+            self.mark_dirty()
+            self.update()
+
+    def set_waveform(self, waveform: Any) -> None:
+        self._waveform = waveform
+        if self._is_unanalyzed():
+            self.mark_dirty()
+            self.update()
+
+    def clear_waveform(self) -> None:
+        had = self._waveform is not None
+        self._waveform = None
         if had and self._is_unanalyzed():
             self.mark_dirty()
             self.update()
@@ -432,7 +518,11 @@ class TimelineCanvas(QWidget):
         if (
             self.total_frames > 0
             and self._is_unanalyzed()
-            and (self.zoom_level > 1.01 or self._thumb_user_interacted)
+            and (
+                self.zoom_level > 1.01
+                or self._thumb_user_interacted
+                or self._thumb_vfr_refetch_pending
+            )
         ):
             self._thumb_req_timer.start()
         else:
@@ -440,9 +530,12 @@ class TimelineCanvas(QWidget):
 
     def _emit_viewport_thumb_request(self) -> None:
         if self.total_frames <= 0 or not self._is_unanalyzed():
+            self._thumb_vfr_refetch_pending = False
             return
-        if self.zoom_level <= 1.01 and not self._thumb_user_interacted:
+        vfr_refetch = self._thumb_vfr_refetch_pending
+        if self.zoom_level <= 1.01 and not self._thumb_user_interacted and not vfr_refetch:
             return
+        self._thumb_vfr_refetch_pending = False
         w = max(1, self.width())
         total_dur_s = self._base_duration_sec()
         if total_dur_s <= 0.0:
@@ -456,22 +549,50 @@ class TimelineCanvas(QWidget):
         film_h = float(_TRACK_FILM_Y2 - _TRACK_FILM_Y1)
         tile_w = max(24.0, film_h * 16.0 / 9.0)
         tile_dur_ms = (tile_w / float(w)) / max(1.0, float(self.zoom_level)) * total_dur_s * 1000.0
-        tol_ms = max(400, int(tile_dur_ms * 0.45))
-        min_gap_ms = max(350, int(tile_dur_ms * 0.75))
+        has_pts = (
+            self.source_timeline is not None
+            or _resolve_preview_pts(self.preview_pts_index) is not None
+        )
+        vfr_nonlinear = has_pts and self._is_vfr_pts_nonlinear()
         k_start = max(0, int(math.floor((vis_l - xs) / tile_w)))
         k_end = min(k_start + 64, int(math.ceil((vis_r - xs) / tile_w)))
         missing: list[float] = []
         last_req_ms = -10**9
+        min_missing_tile_ms = tile_dur_ms
         for k in range(k_start, k_end):
-            mid_x = xs + (k + 0.5) * tile_w
+            tx1 = xs + k * tile_w
+            tx2 = min(xe, tx1 + tile_w)
+            mid_x = tx1 + tile_w * 0.5
             if mid_x > xe:
-                mid_x = min(xe, xs + k * tile_w + max(1.0, (xe - (xs + k * tile_w)) * 0.5))
+                mid_x = min(xe, tx1 + max(1.0, (xe - tx1) * 0.5))
             ts_sec = self._x_to_sec(mid_x, w, total_dur_s)
             ts_ms = int(round(ts_sec * 1000.0))
+            if vfr_nonlinear:
+                left_s = self._x_to_sec(tx1, w, total_dur_s)
+                right_s = self._x_to_sec(tx2, w, total_dur_s)
+                left_half_ms = max(0.0, (ts_sec - left_s) * 1000.0)
+                right_half_ms = max(0.0, (right_s - ts_sec) * 1000.0)
+                if left_half_ms > 1.0 and right_half_ms > 1.0:
+                    local_tile_ms = 2.0 * min(left_half_ms, right_half_ms)
+                else:
+                    local_tile_ms = max(0.0, (right_s - left_s) * 1000.0)
+                eff_tile_ms = min(local_tile_ms, tile_dur_ms) if local_tile_ms > 1.0 else tile_dur_ms
+                tol_ms = (
+                    max(80, int(eff_tile_ms * 0.25))
+                    if vfr_refetch
+                    else max(120, int(eff_tile_ms * 0.45))
+                )
+                min_gap_ms = max(50, int(eff_tile_ms * 0.55))
+            else:
+                eff_tile_ms = tile_dur_ms
+                tol_ms = max(400, int(tile_dur_ms * 0.45))
+                min_gap_ms = max(350, int(tile_dur_ms * 0.75))
             _, dist_ms = self._nearest_thumbnail(ts_ms)
             if dist_ms > tol_ms and (ts_ms - last_req_ms) >= min_gap_ms:
                 missing.append(ts_sec)
                 last_req_ms = ts_ms
+                if eff_tile_ms < min_missing_tile_ms:
+                    min_missing_tile_ms = eff_tile_ms
         if len(missing) > _THUMB_VIEWPORT_MAX:
             n = len(missing)
             missing = [
@@ -479,7 +600,7 @@ class TimelineCanvas(QWidget):
                 for i in range(_THUMB_VIEWPORT_MAX)
             ]
         if missing:
-            self.thumbnail_viewport_requested.emit(tuple(missing), tile_dur_ms < 2500.0)
+            self.thumbnail_viewport_requested.emit(tuple(missing), min_missing_tile_ms < 2500.0)
 
     def mark_dirty(self) -> None:
         self._dirty = True
@@ -501,7 +622,7 @@ class TimelineCanvas(QWidget):
         self._pan_button = None
         self.redraw()
 
-    def _f2x(self, frame_idx: int, canvas_w: int) -> float:
+    def _f2x(self, frame_idx: float, canvas_w: int) -> float:
         if self.total_frames <= 0:
             return 0.0
         return (frame_idx / self.total_frames - self.scroll_offset) * self.zoom_level * canvas_w
@@ -580,13 +701,15 @@ class TimelineCanvas(QWidget):
         pm.fill(QColor(self._pal.get("timeline_bg", "#1A1A1A")))
         if self.total_frames > 0:
             painter = QPainter(pm)
-            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-            self._paint_base_track(painter, w)
-            self._paint_speed_band(painter, w)
-            self._paint_pause_band(painter, w)
-            self._paint_clip_band(painter, w)
-            self._paint_ticks(painter, w, h)
-            painter.end()
+            try:
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                self._paint_base_track(painter, w)
+                self._paint_speed_band(painter, w)
+                self._paint_pause_band(painter, w)
+                self._paint_clip_band(painter, w)
+                self._paint_ticks(painter, w, h)
+            finally:
+                painter.end()
 
         self._static_pixmap = pm
         self._dirty = False
@@ -641,32 +764,20 @@ class TimelineCanvas(QWidget):
         vis_w = vis_r - vis_l
         if vis_w < 1.0:
             return
-        is_dark = self._pal.get("mode", "dark") == "dark"
-        header_col = _BASE_HEADER_DARK if is_dark else _BASE_HEADER_LIGHT
-        footer_col = _BASE_FOOTER_DARK if is_dark else _BASE_FOOTER_LIGHT
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        track_h = float(_TRACK_FOOTER_Y2 - _TRACK_TOP_Y)
-        track_rect = QRectF(vis_l, float(_TRACK_TOP_Y), vis_w, track_h)
+        film_y1 = float(_TRACK_FILM_Y1)
+        film_y2 = float(_TRACK_FILM_Y2)
+        film_h = film_y2 - film_y1
+        upper_rect = QRectF(vis_l, film_y1, vis_w, film_h)
+        total_dur_s = self._base_duration_sec()
+        has_thumb = bool(self._thumb_keys)
 
         painter.save()
         clip_path = QPainterPath()
-        clip_path.addRoundedRect(track_rect, 3.0, 3.0)
+        clip_path.addRoundedRect(upper_rect, 3.0, 3.0)
         painter.setClipPath(clip_path)
 
-        # 顶栏（剪映深青标题条）
-        painter.fillRect(
-            QRectF(vis_l, float(_TRACK_TOP_Y), vis_w, float(_TRACK_HEADER_H)),
-            header_col,
-        )
-        # 中段胶片底色
-        film_h = float(_TRACK_FILM_Y2 - _TRACK_FILM_Y1)
-        painter.fillRect(
-            QRectF(vis_l, float(_TRACK_FILM_Y1), vis_w, film_h),
-            _BASE_TRACK_FILL,
-        )
-        # 固定 16:9 瓦片平铺（锚定轨道物理起点 xs，放大永不拉伸裁缝发糊；按时间取最近缓存图）
-        has_thumb = bool(self._thumb_keys)
-        total_dur_s = self._base_duration_sec()
+        painter.fillRect(upper_rect, _BASE_TRACK_FILL)
         if has_thumb and self.total_frames > 0 and film_h > 0.5 and total_dur_s > 0.0:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             tile_w = max(24.0, film_h * 16.0 / 9.0)
@@ -691,73 +802,291 @@ class TimelineCanvas(QWidget):
                             crop_h = iw / dst_ratio
                             src_rect = QRectF(0.0, (ih - crop_h) * 0.5, iw, crop_h)
                         painter.drawImage(
-                            QRectF(tx1, float(_TRACK_FILM_Y1), tile_w, film_h),
+                            QRectF(tx1, film_y1, tile_w, film_h),
                             img,
                             src_rect,
                         )
                 if k > 0 and vis_l + 1.0 < tx1 < vis_r - 1.0:
                     painter.fillRect(
-                        QRectF(snap_px(tx1, dpr), float(_TRACK_FILM_Y1), 1.0, film_h),
+                        QRectF(snap_px(tx1, dpr), film_y1, 1.0, film_h),
                         _BASE_SLOT_SEP,
                     )
-
-        # 顶栏与胶片区柔和亮青分界线 + 底边收边条
-        painter.fillRect(QRectF(vis_l, float(_TRACK_FILM_Y1), vis_w, 1.0), _BASE_HEADER_DIV)
-        painter.fillRect(
-            QRectF(vis_l, float(_TRACK_FOOTER_Y1), vis_w, float(_TRACK_FOOTER_Y2 - _TRACK_FOOTER_Y1)),
-            footer_col,
-        )
-        painter.fillRect(QRectF(vis_l, float(_TRACK_FOOTER_Y1), vis_w, 1.0), _BASE_HEADER_DIV)
-
-        # 顶栏文字：左侧文件名 + 时长，右侧未分析轻提示（有图时不遮画面）
-        hdr_font = QFont()
-        hdr_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
-        hdr_font.setPointSize(8)
-        painter.setFont(hdr_font)
-        fm_hdr = QFontMetrics(hdr_font)
-        dur_str = self._format_base_duration()
-        left_title = f"{self._video_label}  {dur_str}".strip() if self._video_label else dur_str
-        right_hint = "未分析 · 点击或拖动预览"
-        right_w = float(fm_hdr.horizontalAdvance(right_hint)) if (has_thumb and vis_w >= 260.0) else 0.0
-        if left_title and vis_w >= 80.0:
-            avail_left = max(24.0, vis_w - 16.0 - (right_w + 16.0 if right_w > 0.0 else 0.0))
-            elided = fm_hdr.elidedText(left_title, Qt.TextElideMode.ElideMiddle, int(avail_left))
-            painter.setPen(_BASE_TITLE_COLOR)
-            painter.drawText(
-                QRectF(vis_l + 8.0, float(_TRACK_TOP_Y), avail_left, float(_TRACK_HEADER_H)),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                elided,
-            )
-        if has_thumb and right_w > 0.0:
-            painter.setPen(_BASE_TRACK_HINT)
-            painter.drawText(
-                QRectF(vis_r - right_w - 8.0, float(_TRACK_TOP_Y), right_w + 2.0, float(_TRACK_HEADER_H)),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                right_hint,
-            )
-        elif not has_thumb and vis_w >= 240.0:
+        elif vis_w >= 240.0:
             hint_font = QFont()
             hint_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
             hint_font.setPointSize(9)
             painter.setFont(hint_font)
             painter.setPen(_BASE_TRACK_HINT)
             painter.drawText(
-                QRectF(vis_l, float(_TRACK_FILM_Y1), vis_w, film_h),
+                upper_rect,
                 Qt.AlignmentFlag.AlignCenter,
                 "未分析 · 点击或拖动时间轴预览",
             )
 
+        # 左上轻盈半透明文件名 + 时长小胶囊（不横跨遮挡缩略图）
+        dur_str = self._format_base_duration()
+        left_title = f"{self._video_label}  {dur_str}".strip() if self._video_label else dur_str
+        if left_title and vis_w >= 88.0:
+            pill_font = QFont()
+            pill_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
+            pill_font.setPointSizeF(7.5)
+            painter.setFont(pill_font)
+            fm_pill = QFontMetrics(pill_font)
+            max_pill_w = min(vis_w - 8.0, 260.0)
+            avail_txt = max(24.0, max_pill_w - 12.0)
+            elided = fm_pill.elidedText(left_title, Qt.TextElideMode.ElideMiddle, int(avail_txt))
+            pill_w = min(max_pill_w, float(fm_pill.horizontalAdvance(elided)) + 12.0)
+            pill_rect = QRectF(vis_l + 4.0, film_y1 + 3.0, pill_w, 17.0)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(_BASE_PILL_BORDER, snap_pen_width(1.0, dpr)))
+            painter.setBrush(_BASE_PILL_BG)
+            painter.drawRoundedRect(pill_rect, 3.0, 3.0)
+            painter.setPen(_BASE_TITLE_COLOR)
+            painter.drawText(
+                QRectF(pill_rect.left() + 6.0, pill_rect.top(), max(1.0, pill_w - 10.0), pill_rect.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
         painter.restore()
-        # 锐利 1px 剪映青圆角外框
         pw = snap_pen_width(1.0, dpr)
         half = pw * 0.5
         bx1 = snap_stroke_coord(vis_l + half, pw, dpr)
-        by1 = snap_stroke_coord(float(_TRACK_TOP_Y) + half, pw, dpr)
+        by1 = snap_stroke_coord(film_y1 + half, pw, dpr)
         bx2 = snap_stroke_coord(max(vis_l + half + 1.0, vis_r - half), pw, dpr)
-        by2 = snap_stroke_coord(float(_TRACK_FOOTER_Y2) - half, pw, dpr)
+        by2 = snap_stroke_coord(film_y2 - half, pw, dpr)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QPen(_BASE_BORDER_COLOR, pw))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(bx1, by1, max(1.0, bx2 - bx1), max(1.0, by2 - by1)), 3.0, 3.0)
+        painter.restore()
+
+        self._paint_waveform_track(painter, w, vis_l, vis_r, total_dur_s, dpr)
+
+    def _paint_waveform_track(
+        self,
+        painter: QPainter,
+        w: int,
+        vis_l: float,
+        vis_r: float,
+        total_dur_s: float,
+        dpr: float,
+    ) -> None:
+        vis_w = vis_r - vis_l
+        wave_y1 = float(_TRACK_WAVE_Y1)
+        wave_y2 = float(_TRACK_WAVE_Y2)
+        wave_h = wave_y2 - wave_y1
+        if vis_w < 1.0 or wave_h < 2.0:
+            return
+        is_dark = self._pal.get("mode", "dark") == "dark"
+        bg_col = _WAVE_BG_DARK if is_dark else _WAVE_BG_LIGHT
+        bd_col = _WAVE_BORDER_DARK if is_dark else _WAVE_BORDER_LIGHT
+        wave_rect = QRectF(vis_l, wave_y1, vis_w, wave_h)
+        mid_y = wave_y1 + wave_h * 0.5
+        pw = snap_pen_width(1.0, dpr)
+
+        painter.save()
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(wave_rect, 3.0, 3.0)
+        painter.setClipPath(clip_path)
+        painter.fillRect(wave_rect, bg_col)
+
+        base_y = snap_stroke_coord(mid_y, pw, dpr)
+        painter.setPen(QPen(_WAVE_BASELINE_COLOR, pw))
+        painter.drawLine(QPointF(vis_l, base_y), QPointF(vis_r, base_y))
+
+        wf = self._waveform
+        status = str(getattr(wf, "status", "ready") or "ready") if wf is not None else ""
+        peaks = getattr(wf, "peaks", None) if wf is not None else None
+        raw_hz = getattr(wf, "bin_hz", 50.0) if wf is not None else 50.0
+        try:
+            bin_hz = float(raw_hz) if raw_hz is not None and not isinstance(raw_hz, bool) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            bin_hz = 0.0
+        n_bins = int(len(peaks)) if peaks is not None else 0
+
+        if (
+            wf is not None
+            and status == "ready"
+            and n_bins > 0
+            and math.isfinite(bin_hz)
+            and bin_hz > 0.0
+            and math.isfinite(total_dur_s)
+            and total_dur_s > 0.0
+        ):
+            max_amp = max(2.0, wave_h * 0.5 - 2.0)
+            # 循环外一次解析 PTS 时钟，对低倍竖条做帧内线性插值并复用邻列端点，避免 VFR 截断与重复解析
+            pts = None
+            tb_info = None
+            tb_ms = 0.0
+            n_pts = 0
+            last_pts_s: float | None = None
+            clock = self.source_timeline
+            if clock is not None:
+                c_pts = getattr(clock, "pts", None)
+                c_tb = _resolve_time_base_ratio(getattr(clock, "time_base", None))
+                if c_pts is not None and c_tb is not None and len(c_pts) > 0:
+                    pts, tb_info = c_pts, c_tb
+            else:
+                parsed = _resolve_preview_pts(self.preview_pts_index)
+                if parsed is not None:
+                    pts, tb_ms = parsed
+            if pts is not None:
+                n_pts = len(pts)
+                last_pts_s = _rel_pts_seconds(pts, n_pts - 1, tb_info=tb_info, tb_ms=tb_ms)
+
+            inv_zoom = 1.0 / max(1.0, float(self.zoom_level))
+            inv_w = 1.0 / float(max(1, w))
+            scroll_off = float(self.scroll_offset)
+            tf_f = float(self.total_frames)
+            tail_step = 1.0 / max(1e-6, float(self.fps))
+            if last_pts_s is not None and n_pts == self.total_frames:
+                end = preview_end_seconds(self.preview_pts_index, last_pts_s, self.fps)
+                if clock is not None:
+                    end = float(getattr(clock, "span", last_pts_s + tail_step))
+                if end is not None and math.isfinite(end) and end > last_pts_s:
+                    total_dur_s = end
+                    tail_step = end - last_pts_s
+            # 画面仍使用完整视频时钟。末桶只延伸到实际采样终点，不能把短音轨拉长。
+            wave_end = min(total_dur_s, n_bins / bin_hz)
+            sampled = getattr(wf, "duration_sec", None)
+            if (isinstance(sampled, (int, float)) and not isinstance(sampled, bool)
+                    and math.isfinite(sampled) and sampled > 0):
+                wave_end = min(wave_end, sampled)
+            end_bin = wave_end * bin_hz
+            # 时间基换算后整数端点可能向上漂移几个浮点单位，例如 1.1 * 50。
+            n_bins = min(n_bins, max(1, math.ceil(end_bin - 4 * math.ulp(end_bin))))
+
+            def _x_to_sec_smooth(x_val: float) -> float:
+                ratio = max(0.0, min(scroll_off + (x_val * inv_w) * inv_zoom, 1.0))
+                if pts is None or n_pts <= 0:
+                    return ratio * total_dur_s
+                f_pos = ratio * tf_f
+                f0 = int(f_pos)
+                frac = f_pos - float(f0)
+                if f0 < n_pts - 1:
+                    t0 = _rel_pts_seconds(pts, f0, tb_info=tb_info, tb_ms=tb_ms)
+                    t1 = _rel_pts_seconds(pts, f0 + 1, tb_info=tb_info, tb_ms=tb_ms)
+                    if t0 is not None and t1 is not None:
+                        return max(0.0, min(t0 + frac * max(0.0, t1 - t0), total_dur_s))
+                    if t0 is not None:
+                        return max(0.0, min(t0, total_dur_s))
+                elif last_pts_s is not None:
+                    return max(0.0, min(last_pts_s + max(0.0, f_pos - float(n_pts - 1)) * tail_step, total_dur_s))
+                return ratio * total_dur_s
+
+            sec_l = _x_to_sec_smooth(vis_l)
+            sec_r = _x_to_sec_smooth(vis_r)
+            bins_per_px = (max(0.0, sec_r - sec_l) * bin_hz) / max(1.0, vis_w)
+            if bins_per_px >= 0.75:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                xi0 = max(0, int(math.floor(vis_l)))
+                xi1 = min(w, int(math.ceil(vis_r)))
+                s0 = _x_to_sec_smooth(float(xi0))
+                for xi in range(xi0, xi1):
+                    if s0 >= wave_end:
+                        break
+                    s1 = _x_to_sec_smooth(float(xi + 1))
+                    b0 = max(0, int(s0 * bin_hz))
+                    s0 = s1
+                    if b0 >= n_bins:
+                        continue
+                    b1 = min(n_bins, max(b0 + 1, int(math.ceil(s1 * bin_hz))))
+                    seg = peaks[b0:b1]
+                    pk = int(seg.max()) if hasattr(seg, "max") else int(max(seg))
+                    if pk <= 0:
+                        continue
+                    amp = max(1.0, (float(pk) / 255.0) * max_amp)
+                    sx0 = snap_px(float(xi), dpr)
+                    sx1 = max(sx0 + 1.0 / dpr, snap_px(float(xi + 1), dpr))
+                    sy0 = snap_px(mid_y - amp, dpr)
+                    sy1 = max(sy0 + 2.0 / dpr, snap_px(mid_y + amp, dpr))
+                    painter.fillRect(QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0), _WAVE_BAR_COLOR)
+            else:
+                b_start = max(0, int(math.floor(sec_l * bin_hz)) - 1)
+                b_end = min(n_bins - 1, int(math.ceil(sec_r * bin_hz)) + 1)
+                if b_start <= b_end:
+                    top_pts: list[QPointF] = []
+                    bot_pts: list[QPointF] = []
+                    for b in range(b_start, b_end + 1):
+                        center = (b + min(b + 1, end_bin)) * 0.5 / bin_hz
+                        xb = self._sec_to_x(center, w, total_dur_s)
+                        pk = int(peaks[b])
+                        amp = (float(pk) / 255.0) * max_amp if pk > 0 else 0.0
+                        top_pts.append(QPointF(xb, mid_y - amp))
+                        bot_pts.append(QPointF(xb, mid_y + amp))
+                    # 各桶中心之间线性插值，首尾半桶延伸至实际边界，包括只有一个桶时。
+                    if b_start == 0:
+                        xl = self._sec_to_x(0.0, w, total_dur_s)
+                        top_pts.insert(0, QPointF(xl, top_pts[0].y()))
+                        bot_pts.insert(0, QPointF(xl, bot_pts[0].y()))
+                    if b_end == n_bins - 1:
+                        xr = self._sec_to_x(wave_end, w, total_dur_s)
+                        top_pts.append(QPointF(xr, top_pts[-1].y()))
+                        bot_pts.append(QPointF(xr, bot_pts[-1].y()))
+                    if top_pts[-1].x() > vis_l and top_pts[0].x() < vis_r:
+                        poly = QPolygonF(top_pts + list(reversed(bot_pts)))
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(_WAVE_POLY_FILL)
+                        painter.drawPolygon(poly)
+                        painter.setPen(QPen(_WAVE_BAR_COLOR, pw))
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawPolyline(QPolygonF(top_pts))
+                        painter.drawPolyline(QPolygonF(bot_pts))
+
+            if vis_w >= 140.0:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                wf_font = QFont()
+                wf_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
+                wf_font.setPointSizeF(7.0)
+                painter.setFont(wf_font)
+                fm_wf = QFontMetrics(wf_font)
+                badge_txt = "音频波形"
+                bw = float(fm_wf.horizontalAdvance(badge_txt)) + 10.0
+                badge_rect = QRectF(vis_l + 4.0, wave_y1 + 2.0, bw, wave_h - 4.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(_WAVE_BADGE_BG)
+                painter.drawRoundedRect(badge_rect, 2.5, 2.5)
+                painter.setPen(_WAVE_BADGE_FG)
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+        elif wf is not None and status == "loading" and vis_w >= 120.0:
+            wf_font = QFont()
+            wf_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
+            wf_font.setPointSizeF(7.0)
+            painter.setFont(wf_font)
+            painter.setPen(_WAVE_MUTED_FG)
+            painter.drawText(
+                QRectF(vis_l + 6.0, wave_y1, vis_w - 12.0, wave_h),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                "音频波形加载中…",
+            )
+        elif wf is not None and status in ("no_audio", "unavailable") and vis_w >= 72.0:
+            caption = "无音轨" if status == "no_audio" else "波形不可用"
+            reason = getattr(wf, "unavailable_reason", "")
+            if reason and status == "unavailable" and vis_w >= 200.0:
+                caption += f"（{reason}）"
+            wf_font = QFont()
+            wf_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
+            wf_font.setPointSizeF(7.0)
+            painter.setFont(wf_font)
+            painter.setPen(_WAVE_MUTED_FG)
+            painter.drawText(
+                QRectF(vis_l + 6.0, wave_y1, vis_w - 12.0, wave_h),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                caption,
+            )
+
+        painter.restore()
+        half = pw * 0.5
+        bx1 = snap_stroke_coord(vis_l + half, pw, dpr)
+        by1 = snap_stroke_coord(wave_y1 + half, pw, dpr)
+        bx2 = snap_stroke_coord(max(vis_l + half + 1.0, vis_r - half), pw, dpr)
+        by2 = snap_stroke_coord(wave_y2 - half, pw, dpr)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(bd_col, pw))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRectF(bx1, by1, max(1.0, bx2 - bx1), max(1.0, by2 - by1)), 3.0, 3.0)
         painter.restore()
@@ -1040,25 +1369,14 @@ class TimelineCanvas(QWidget):
         else:
             step = max(1, fps_int // 6)
 
-        y_bot = snap_px(float(h - 20), dpr)
-        y_mid = snap_px(float(h - 30), dpr)
-        y_min = snap_px(float(h - 25), dpr)
+        y_top_base = snap_px(14.0, dpr)
+        y_top_mid = snap_px(6.0, dpr)
+        y_top_min = snap_px(10.0, dpr)
+        y_bot = snap_px(float(_SPEED_BAND_Y1), dpr)
+        y_mid = snap_px(float(_TRACK_FILM_Y2), dpr)
+        y_min = snap_px(float(_SPEED_BAND_Y1 - 3), dpr)
 
-        def _draw_tick(px: float, is_second: bool, sec: int, frame_idx: int) -> None:
-            spx = snap_stroke_coord(px, tick_pw, dpr)
-            if is_second:
-                painter.setPen(QPen(QColor("#888888"), tick_pw))
-                painter.drawLine(QPointF(spx, 0.0), QPointF(spx, y_bot))
-                m, s = divmod(max(0, sec), 60)
-                label = f"{m}:{s:02d}" if m > 0 else f"{s}s"
-                painter.setPen(QColor("#999999"))
-                painter.drawText(QPointF(spx + 2.0, 11.0), label)
-            elif frame_idx % 5 == 0:
-                painter.setPen(QPen(QColor("#666666"), tick_pw))
-                painter.drawLine(QPointF(spx, y_mid), QPointF(spx, y_bot))
-            else:
-                painter.setPen(QPen(QColor("#444444"), tick_pw))
-                painter.drawLine(QPointF(spx, y_min), QPointF(spx, y_bot))
+        ticks: list[tuple[float, bool, int, int]] = []
 
         if pts is None or (tb_info is None and preview_tb_ms <= 0.0):
             start_sec = max(0, start_f // fps_int)
@@ -1076,7 +1394,7 @@ class TimelineCanvas(QWidget):
                     px = self._f2x(f, w)
                     if px < 0 or px > w:
                         continue
-                    _draw_tick(px, off == 0, sec_idx if off == 0 else 0, f)
+                    ticks.append((px, off == 0, sec_idx if off == 0 else 0, f))
         else:
             def _pts_sec(i: int, frame_idx: int) -> int:
                 sec_val = _rel_pts_seconds(pts, i, tb_info=tb_info, tb_ms=preview_tb_ms)
@@ -1101,7 +1419,55 @@ class TimelineCanvas(QWidget):
                 px = self._f2x(f, w)
                 if px < 0 or px > w:
                     continue
-                _draw_tick(px, is_second, sec, f)
+                ticks.append((px, is_second, sec, f))
+
+        # 第一遍：绘制整秒贯通竖线与时间标签，并记录文字占用横区间供上排刻度自动避让
+        fm_tick = QFontMetrics(tick_font)
+        label_ranges: list[tuple[float, float]] = []
+        last_label_right = -1e9
+        pen_sec = QPen(QColor("#888888"), tick_pw)
+        col_sec_txt = QColor("#A8AEBC")
+        for px, is_second, sec, _f in ticks:
+            if not is_second:
+                continue
+            spx = snap_stroke_coord(px, tick_pw, dpr)
+            painter.setPen(pen_sec)
+            painter.drawLine(QPointF(spx, 0.0), QPointF(spx, y_bot))
+            m, s = divmod(max(0, sec), 60)
+            label = f"{m}:{s:02d}" if m > 0 else f"{s}s"
+            lx = spx + 2.0
+            lw = float(fm_tick.horizontalAdvance(label))
+            if lx + lw > w - 2.0:
+                lx = spx - lw - 2.0
+            if lx >= max(0.0, last_label_right + 4.0) and lx + lw <= w - 1.0:
+                painter.setPen(col_sec_txt)
+                painter.drawText(QPointF(lx, 11.0), label)
+                label_ranges.append((lx - 1.5, lx + lw + 1.5))
+                last_label_right = lx + lw
+
+        # 第二遍：绘制上下双排 5 帧中线与 1 帧短线（上排自动避让整秒时间字，下排在中缝黑带零遮挡）
+        pen_top_mid = QPen(QColor("#8B92A3"), tick_pw)
+        pen_top_min = QPen(QColor("#5E6475"), tick_pw)
+        pen_bot_mid = QPen(QColor("#7A8090"), tick_pw)
+        pen_bot_min = QPen(QColor("#525766"), tick_pw)
+        pen_bot_mid.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen_bot_min.setCapStyle(Qt.PenCapStyle.FlatCap)
+        for px, is_second, _sec, frame_idx in ticks:
+            if is_second:
+                continue
+            spx = snap_stroke_coord(px, tick_pw, dpr)
+            is_mid = (frame_idx % 5) == 0
+            if not any(l0 <= spx <= l1 for l0, l1 in label_ranges):
+                painter.setPen(pen_top_mid if is_mid else pen_top_min)
+                painter.drawLine(
+                    QPointF(spx, y_top_mid if is_mid else y_top_min),
+                    QPointF(spx, y_top_base),
+                )
+            painter.setPen(pen_bot_mid if is_mid else pen_bot_min)
+            painter.drawLine(
+                QPointF(spx, y_mid if is_mid else y_min),
+                QPointF(spx, y_bot),
+            )
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -1706,6 +2072,12 @@ class QtTimelineWidget(QFrame):
                     self.lbl_frame_sec.setMinimumWidth(need_w)
         self.set_frame_readout(self.canvas.current_frame_idx, self.canvas.fps)
         self.canvas.redraw()
+        if eff is not None and self.canvas._is_unanalyzed() and self.canvas._is_vfr_pts_nonlinear():
+            self.canvas._thumb_vfr_refetch_pending = True
+            self.canvas._schedule_viewport_thumbs()
+        elif eff is None:
+            self.canvas._thumb_vfr_refetch_pending = False
+            self.canvas._schedule_viewport_thumbs()
 
     def set_available_wheel_modes(self, modes: Iterable[str]) -> None:
         """按有序有效模式集合动态显隐 3 个滚轮分段按钮（3→2→1→0，0 时隐藏容器）。"""
@@ -1812,25 +2184,60 @@ class QtTimelineWidget(QFrame):
         self._sync_anchor_width(self.btn_zoom_reset, 18)
         self.zoom_changed.emit(zoom)
 
-    def set_video_meta(self, total_frames: int, fps: float, source_timeline: Any = None) -> None:
+    def set_video_meta(
+        self,
+        total_frames: int,
+        fps: float,
+        source_timeline: Any = None,
+        *,
+        preserve_view: bool = False,
+    ) -> None:
+        prev_pts = (
+            self.canvas.preview_pts_index
+            if (preserve_view and source_timeline is None)
+            else None
+        )
         self.canvas.total_frames = max(0, int(total_frames))
         self.canvas.fps = _safe_fps(fps)
         self.canvas.source_timeline = source_timeline
         self.canvas.preview_pts_index = None
-        self.canvas.zoom_level = 1.0
-        self.canvas.scroll_offset = 0.0
-        if self.canvas._thumb_user_interacted:
-            self.canvas._schedule_viewport_thumbs()
+        self.canvas._thumb_vfr_refetch_pending = False
+        if preserve_view:
+            if self.canvas.total_frames <= 0:
+                self.canvas.zoom_level = 1.0
+                self.canvas.scroll_offset = 0.0
+                self.canvas.current_frame_idx = 0
+            else:
+                w = max(1, self.canvas.width())
+                max_zoom = max(500.0, 30.0 * self.canvas.total_frames / w)
+                self.canvas.zoom_level = max(1.0, min(float(self.canvas.zoom_level), max_zoom))
+                vw = 1.0 / self.canvas.zoom_level
+                self.canvas.scroll_offset = (
+                    0.0
+                    if self.canvas.zoom_level <= 1.0
+                    else max(0.0, min(float(self.canvas.scroll_offset), 1.0 - vw))
+                )
+                self.canvas.current_frame_idx = max(
+                    0, min(int(self.canvas.current_frame_idx), self.canvas.total_frames - 1)
+                )
+            if self.canvas._thumb_user_interacted:
+                self.canvas._schedule_viewport_thumbs()
+            self.btn_zoom_reset.setText(f"{self.canvas.zoom_level:.1f}×")
         else:
-            self.canvas._thumb_req_timer.stop()
-        self.canvas.current_frame_idx = 0
-        self.canvas.selected_pause_id = None
-        self.canvas._panning = False
-        self.canvas._pan_button = None
-        self.canvas.active_handle = None
-        self.canvas._pending_candidates = []
-        self.canvas._clip_drag_notified = False
-        self.btn_zoom_reset.setText("1.0×")
+            self.canvas.zoom_level = 1.0
+            self.canvas.scroll_offset = 0.0
+            if self.canvas._thumb_user_interacted:
+                self.canvas._schedule_viewport_thumbs()
+            else:
+                self.canvas._thumb_req_timer.stop()
+            self.canvas.current_frame_idx = 0
+            self.canvas.selected_pause_id = None
+            self.canvas._panning = False
+            self.canvas._pan_button = None
+            self.canvas.active_handle = None
+            self.canvas._pending_candidates = []
+            self.canvas._clip_drag_notified = False
+            self.btn_zoom_reset.setText("1.0×")
         self._sync_anchor_width(self.btn_zoom_reset, 18)
         max_f = max(0, int(total_frames) - 1)
         cfr_max_sec = max_f / self.canvas.fps if self.canvas.fps > 0 else 0.0
@@ -1855,8 +2262,11 @@ class QtTimelineWidget(QFrame):
         self.lbl_frame_sec.setMinimumWidth(
             self._anchor_text_width(self.lbl_frame_sec, max_txt, 16)
         )
-        self.set_frame_readout(0, self.canvas.fps)
-        self.canvas.redraw()
+        if prev_pts is not None:
+            self.set_preview_pts_index(prev_pts)
+        else:
+            self.set_frame_readout(self.canvas.current_frame_idx, self.canvas.fps)
+            self.canvas.redraw()
 
     def set_segments(
         self,
@@ -1882,6 +2292,12 @@ class QtTimelineWidget(QFrame):
 
     def clear_thumbnails(self) -> None:
         self.canvas.clear_thumbnails()
+
+    def set_waveform(self, waveform: Any) -> None:
+        self.canvas.set_waveform(waveform)
+
+    def clear_waveform(self) -> None:
+        self.canvas.clear_waveform()
 
     def set_current_frame(self, frame_idx: int) -> None:
         if self.canvas.total_frames > 0:

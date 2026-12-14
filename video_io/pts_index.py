@@ -14,7 +14,7 @@ from typing import Any
 import cv2
 
 import app_core
-from media_utils import CombinedCancelEvent
+from media_utils import CombinedCancelEvent, mp4_display_tail_ticks
 
 from .common import (
     PreviewPtsIndex,
@@ -333,6 +333,14 @@ def _verify_fresh_cap_tail(
                 return None, "预览 PTS 尾帧不可达或不对齐，降级原逻辑"
             return None, None
         cal_idx = cal_idx.with_origin_offset(origin_off, tail_verified=True)
+    elif (cal_idx.last_duration_ms is not None and isfinite(cal_idx.last_duration_ms)
+          and cal_idx.last_duration_ms > 0):
+        # 短片及 TS/AVI 等容器复用当前句柄补验尾帧并确认其后确为 EOF；验不到仍只用于导航。
+        reachable = (not has_f1 and not cap.grab()) if len(cal_idx.pts) == 1 else (
+            _verify_cap_tail_reachable(cap, cal_idx, cancel_event=cancel_event, require_eof=True)
+        )
+        if reachable:
+            cal_idx = cal_idx.with_origin_offset(origin_off, tail_verified=True)
     return cal_idx, None
 
 
@@ -384,6 +392,7 @@ def _verify_cap_tail_reachable(
     cal_idx: PreviewPtsIndex,
     *,
     cancel_event: threading.Event | None = None,
+    require_eof: bool = False,
 ) -> bool:
     if not cal_idx.pts:
         return False
@@ -391,15 +400,21 @@ def _verify_cap_tail_reachable(
 
     def _forward_to_tail(first_m: float, max_steps: int) -> bool:
         last_m = first_m
+        reached_eof = False
         for _ in range(max_steps):
             if cancel_event is not None and cancel_event.is_set():
                 return False
             if not cap.grab():
+                reached_eof = True
                 break
             m_next = cap.get(cv2.CAP_PROP_POS_MSEC)
             if isfinite(m_next):
                 last_m = float(m_next)
-        return _hit_matches_frame(cal_idx.lookup_ms(last_m), last_idx)
+        if not _hit_matches_frame(cal_idx.lookup_ms(last_m), last_idx):
+            return False
+        if require_eof and not reached_eof:
+            return not cap.grab()
+        return True
 
     if cancel_event is not None and cancel_event.is_set():
         return False
@@ -409,7 +424,9 @@ def _verify_cap_tail_reachable(
         if isfinite(m_tail):
             hit_t = cal_idx.lookup_ms(float(m_tail))
             if _hit_matches_frame(hit_t, last_idx):
-                return True
+                if not require_eof or not cap.grab():
+                    return True
+                return False
             if hit_t is not None:
                 hit_lo = hit_t[0] if isinstance(hit_t, tuple) else hit_t
                 if 0 <= last_idx - hit_lo <= 256:
@@ -611,9 +628,21 @@ def _parse_stage1_framecrc(
         )
         return None
 
+    packet_pts, packet_duration = keep_rows[-1]
     keep_rows.sort()
     pts_tuple = tuple(p for p, _ in keep_rows)
     last_dur_ticks = keep_rows[-1][1]
+    track_duration_sec: float | None = None
+    if is_real_file and ext in _MP4_TRACK_DUR_EXTS:
+        track_duration_sec = _read_mp4_track_duration_sec(path)
+        if not discard_pts:
+            try:
+                last_dur_ticks = mp4_display_tail_ticks(
+                    pts_tuple[0], pts_tuple[-1], last_dur_ticks, packet_pts, packet_duration,
+                    (track_duration_sec or 0) * 1000 / time_base_ms, (d for _, d in keep_rows))
+            except ValueError as exc:
+                app_core.warn(str(exc), "video_io")
+                return None
     last_duration_ms: float | None = None
     if last_dur_ticks > 0:
         try:
@@ -622,10 +651,6 @@ def _parse_stage1_framecrc(
             dur_ms = float("nan")
         if isfinite(dur_ms) and dur_ms > 0.0:
             last_duration_ms = dur_ms
-
-    track_duration_sec: float | None = None
-    if is_real_file and ext in _MP4_TRACK_DUR_EXTS:
-        track_duration_sec = _read_mp4_track_duration_sec(path)
 
     return _finalize_preview_pts_index(time_base_ms, pts_tuple, last_duration_ms, track_duration_sec)
 
@@ -771,7 +796,9 @@ def _build_preview_pts_index(
             fast_res = _resolve_hook("_fast_parse_mp4_pts_index", _fast_parse_mp4_pts_index, _ORIG_FAST_PARSE_MP4, "video_io.container_fast")(path, expected_total, cancel_event=comb_cancel)
         elif ext in _MKV_FAST_EXTS:
             fast_res = _resolve_hook("_fast_parse_mkv_pts_index", _fast_parse_mkv_pts_index, _ORIG_FAST_PARSE_MKV, "video_io.container_fast")(path, expected_total, cancel_event=comb_cancel)
-        if fast_res is not None:
+        # 能定位末帧并不意味着知道它显示多久。缺时长时复用下方的包级读取，
+        # 让预览、波形和时间轴共用一份经过首尾校验的索引。
+        if fast_res is not None and fast_res[2] is not None and isfinite(fast_res[2]) and fast_res[2] > 0:
             idx = _finalize_preview_pts_index(*fast_res)
         used_fast = fast_res is not None and idx is not None
         if idx is None and not comb_cancel.is_set():

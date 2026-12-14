@@ -247,6 +247,73 @@ def vector_icon(kind: str, color: str | QColor, size: int = 12, *, dpr: float | 
         tube.lineTo(s * 0.10, s * 0.095)
         painter.drawPath(tube)
         painter.restore()
+    elif kind == "export_whole":
+        pw = snap_pen_width(max(1.15, s * 0.10), eff_dpr)
+        pen = QPen(col, pw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        x1 = snap_stroke_coord(s * 0.12, pw, eff_dpr)
+        y1 = snap_stroke_coord(s * 0.19, pw, eff_dpr)
+        x2 = snap_stroke_coord(s * 0.88, pw, eff_dpr)
+        y2 = snap_stroke_coord(s * 0.81, pw, eff_dpr)
+        painter.drawRoundedRect(QRectF(x1, y1, max(1.0, x2 - x1), max(1.0, y2 - y1)), 1.8, 1.8)
+        tri = QPolygonF([
+            QPointF(s * 0.41, s * 0.35),
+            QPointF(s * 0.68, s * 0.50),
+            QPointF(s * 0.41, s * 0.65),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawPolygon(tri)
+    elif kind == "export_segments":
+        bw = max(1, round(s * 0.19 * eff_dpr)) / eff_dpr
+        gap = max(1, round(s * 0.13 * eff_dpr)) / eff_dpr
+        bh = snap_px(s * 0.62, eff_dpr)
+        y0 = snap_px((s - bh) * 0.5, eff_dpr)
+        x0 = snap_px((s - (3.0 * bw + 2.0 * gap)) * 0.5, eff_dpr)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        for i in range(3):
+            bx = x0 + i * (bw + gap)
+            painter.drawRoundedRect(QRectF(bx, y0, bw, bh), 1.2, 1.2)
+    elif kind in ("vol_high", "vol_low", "vol_mute", "vol_pause2a"):
+        # 喇叭主体（实心多边形 + 像素对齐，14–16px 在 1.0x–2.0x DPR 锐利不发虚）
+        body = QPolygonF([
+            QPointF(snap_px(s * 0.12, eff_dpr), snap_px(s * 0.37, eff_dpr)),
+            QPointF(snap_px(s * 0.31, eff_dpr), snap_px(s * 0.37, eff_dpr)),
+            QPointF(snap_px(s * 0.53, eff_dpr), snap_px(s * 0.19, eff_dpr)),
+            QPointF(snap_px(s * 0.53, eff_dpr), snap_px(s * 0.81, eff_dpr)),
+            QPointF(snap_px(s * 0.31, eff_dpr), snap_px(s * 0.63, eff_dpr)),
+            QPointF(snap_px(s * 0.12, eff_dpr), snap_px(s * 0.63, eff_dpr)),
+        ])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawPolygon(body)
+        if kind == "vol_mute":
+            pw = snap_pen_width(max(1.25, s * 0.10), eff_dpr)
+            pen = QPen(col, pw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(QPointF(s * 0.67, s * 0.36), QPointF(s * 0.90, s * 0.64))
+            painter.drawLine(QPointF(s * 0.90, s * 0.36), QPointF(s * 0.67, s * 0.64))
+        elif kind == "vol_pause2a":
+            bw = max(1, round(s * 0.105 * eff_dpr)) / eff_dpr
+            gap = max(1, round(s * 0.085 * eff_dpr)) / eff_dpr
+            bh = snap_px(s * 0.36, eff_dpr)
+            y0 = snap_px((s - bh) * 0.5, eff_dpr)
+            x0 = snap_px(s * 0.66, eff_dpr)
+            painter.drawRoundedRect(QRectF(x0, y0, bw, bh), 0.7, 0.7)
+            painter.drawRoundedRect(QRectF(x0 + bw + gap, y0, bw, bh), 0.7, 0.7)
+        else:
+            pw = snap_pen_width(max(1.2, s * 0.092), eff_dpr)
+            pen = QPen(col, pw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            r1 = s * 0.17
+            painter.drawArc(QRectF(s * 0.52 - r1, s * 0.50 - r1, r1 * 2, r1 * 2), -45 * 16, 90 * 16)
+            if kind == "vol_high":
+                r2 = s * 0.33
+                painter.drawArc(QRectF(s * 0.52 - r2, s * 0.50 - r2, r2 * 2, r2 * 2), -48 * 16, 96 * 16)
 
     painter.end()
     _VECTOR_ICON_CACHE[cache_key] = pm

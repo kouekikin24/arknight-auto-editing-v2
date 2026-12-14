@@ -129,6 +129,17 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         lw_raw = prefs.get("osd_lock_width", True)
         self._osd_lock_width: bool = lw_raw if isinstance(lw_raw, bool) else True
         self._osd_popup: OsdStylePopup | None = None
+        pa_en = prefs.get("preview_audio_enabled", True)
+        self._audio_enabled: bool = pa_en if isinstance(pa_en, bool) else True
+        pa_vol = prefs.get("preview_audio_volume", 80)
+        self._audio_volume: int = (
+            max(1, min(100, int(pa_vol)))
+            if isinstance(pa_vol, int) and not isinstance(pa_vol, bool)
+            else 80
+        )
+        self._audio_has_track: bool | None = None
+        self._audio_auto_muted_io: bool = False
+        self._vol_popup_pinned: bool = False
         raw_wm = prefs.get("wheel_mode")
         self._wheel_mode_pref: str | None = raw_wm if raw_wm in ("zoom", "step", "pause") else None
         avail_wm = ui_commands.active_wheel_modes(self._bindings, self._visible_ids)
@@ -162,6 +173,8 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             callbacks=self._bridge.make_callbacks(),
             battle_scope_path=battle_scope_path,
         )
+        self.session.set_preview_audio_volume(self._audio_volume)
+        self.session.set_preview_audio_enabled(self._audio_enabled)
         self.session.set_ui_dispatcher(self._dispatch_to_main)
 
         self._apply_saved_geometry(helpers._parse_safe_geometry(prefs.get("window_geometry")))
@@ -237,6 +250,9 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             self._solo_mod_pending = None
             self._stop_key_hold(flush_seek=True)
             self._cancel_timeline_drag_if_active()
+            self._vol_popup_pinned = False
+            if hasattr(self, "_vol_popup"):
+                self._vol_popup.hide()
             return False
         if etype == QEvent.Type.Shortcut:
             self._solo_mod_pending = None
@@ -269,6 +285,15 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             self._solo_mod_pending = None
             if etype == QEvent.Type.KeyPress:
                 self._stop_key_hold(flush_seek=False)
+                if (
+                    isinstance(event, QKeyEvent)
+                    and event.key() == Qt.Key.Key_Escape
+                    and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                    and not event.isAutoRepeat()
+                    and self.session.is_task_active("analysis")
+                ):
+                    self.cancel_analysis()
+                    return True
             elif isinstance(event, QKeyEvent) and not event.isAutoRepeat():
                 self._stop_key_hold(flush_seek=True)
             return False
@@ -318,6 +343,16 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             return True
 
         if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if hasattr(self, "_vol_popup") and self._vol_popup.isVisible():
+                in_vol = (
+                    obj is self.btn_audio
+                    or obj is self._vol_popup
+                    or self.btn_audio.isAncestorOf(obj)
+                    or self._vol_popup.isAncestorOf(obj)
+                )
+                if not in_vol:
+                    self._vol_popup_pinned = False
+                    self._vol_popup.hide()
             self._solo_mod_pending = None
             if obj is self.timeline.canvas or self.timeline.canvas.isAncestorOf(obj):
                 if self._hold_cmd_id is not None:
@@ -384,15 +419,27 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
                 self.toggle_play()
             return True
         if (
+            event.key() == Qt.Key.Key_M
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and not self._token_to_cmds.get("M")
+        ):
+            if not event.isAutoRepeat():
+                self.toggle_preview_audio_mute()
+            return True
+        if (
             event.key() == Qt.Key.Key_Escape
             and event.modifiers() == Qt.KeyboardModifier.NoModifier
             and not event.isAutoRepeat()
-            and self.session.is_task_active("analysis")
         ):
-            if self._hold_cmd_id is not None:
-                self._stop_key_hold(flush_seek=False)
-            self.cancel_analysis()
-            return True
+            if self.session.is_task_active("analysis"):
+                if self._hold_cmd_id is not None:
+                    self._stop_key_hold(flush_seek=False)
+                self.cancel_analysis()
+                return True
+            if hasattr(self, "_vol_popup") and self._vol_popup.isVisible():
+                self._vol_popup_pinned = False
+                self._vol_popup.hide()
+                return True
 
         tok = _resolve_hook("normalize_shortcut", normalize_shortcut)(_resolve_hook("qt_key_event_token", qt_key_event_token)(event))
         if not tok:
@@ -429,11 +476,17 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
 
     def moveEvent(self, event: QMoveEvent) -> None:  # noqa: N802
         super().moveEvent(event)
+        if hasattr(self, "_vol_popup") and self._vol_popup.isVisible():
+            self._vol_popup_pinned = False
+            self._vol_popup.hide()
         if not (self.isMaximized() or self.isFullScreen() or self.isMinimized()):
             self._last_normal_pos = self.pos()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if hasattr(self, "_vol_popup") and self._vol_popup.isVisible():
+            self._vol_popup_pinned = False
+            self._vol_popup.hide()
         self._cancel_theme_reveal()
         if not (self.isMaximized() or self.isFullScreen() or self.isMinimized()):
             self._last_normal_pos = self.pos()
@@ -531,6 +584,11 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         self._stop_key_hold(flush_seek=False)
         self._stall_timer.stop()
         self._align_timer.stop()
+        if hasattr(self, "_vol_hide_timer"):
+            self._vol_hide_timer.stop()
+        if hasattr(self, "_vol_popup"):
+            with contextlib.suppress(RuntimeError):
+                self._vol_popup.close()
         if self._osd_popup is not None:
             with contextlib.suppress(RuntimeError):
                 self._osd_popup.close()

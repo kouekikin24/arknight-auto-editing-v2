@@ -1,6 +1,6 @@
 """Bind dependent readers to the same source recording."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import os
 import shutil
 from tempfile import TemporaryDirectory
@@ -37,6 +37,26 @@ if os.name == 'nt':
     _drive_type = _kernel.GetDriveTypeW
     _drive_type.argtypes = (wintypes.LPCWSTR,)
     _drive_type.restype = wintypes.UINT
+    _get_file_info = _kernel.GetFileInformationByHandleEx
+    _get_file_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _get_file_info.restype = wintypes.BOOL
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [('created', ctypes.c_longlong), ('accessed', ctypes.c_longlong),
+                    ('written', ctypes.c_longlong), ('changed', ctypes.c_longlong),
+                    ('attributes', wintypes.DWORD)]
+
+
+def file_change_time(stream, st):
+    """Return a change timestamp from the same open handle as the sampled bytes."""
+    if os.name != 'nt':
+        return st.st_ctime_ns
+    import msvcrt
+
+    info = _FileBasicInfo()
+    if _get_file_info(msvcrt.get_osfhandle(stream.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info)):
+        return info.changed * 100 if info.changed > 0 else None
+    return None
 
 
 def _windows_local_path(path):
@@ -80,6 +100,12 @@ def _windows_source(video_path, *, local_only=True):
             raise
         except OSError as error:
             raise SourceGuardError(f'无法确认原录像的本机路径，请重新加载录像后重试。\n{error}') from error
+        if not local_only:
+            # 保留普通模式的规范路径拼写，使已建立的预览和关键帧缓存仍能复用。
+            with suppress(OSError):
+                canonical = os.path.realpath(local_path)
+                if os.path.samefile(protected_path, canonical):
+                    protected_path = canonical
         yield protected_path
     finally:
         if not _close_handle(handle):

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, asdict
 import cv2
 
 import app_core
+from media_utils import VideoFileKey, video_file_key
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -66,7 +67,7 @@ _INFO_LOCK = threading.Lock()
 _FFMPEG_INFO_CACHE: dict[str, dict] = {}
 _ENCODER_CACHE: dict[str, bool] = {}
 _BITRATE_PROBE_LOCK = threading.Lock()
-_BITRATE_PROBE_CACHE: dict[tuple[str, int, int, str], int] = {}
+_BITRATE_PROBE_CACHE: dict[tuple[VideoFileKey, str], int] = {}
 _PROFILE_LOCK = threading.Lock()
 _PROFILE_MEM: "GpuProfile | None" = None
 _PROFILE_MEM_KEY: str | None = None
@@ -380,18 +381,8 @@ def probe_video_bitrate_kbps(
         exe = resolve_ffmpeg_path(ffmpeg_path)
     except FileNotFoundError:
         return None
-    try:
-        st = os.stat(video_path)
-        file_size: int | None = int(st.st_size)
-        cache_key: tuple[str, int, int, str] | None = (
-            os.path.normcase(os.path.abspath(video_path)),
-            int(st.st_mtime_ns),
-            file_size,
-            os.path.normcase(exe),
-        )
-    except OSError:
-        file_size = None
-        cache_key = None
+    identity = video_file_key(video_path)
+    cache_key = (identity, os.path.normcase(exe)) if identity is not None else None
     if cache_key is not None:
         with _BITRATE_PROBE_LOCK:
             cached = _BITRATE_PROBE_CACHE.get(cache_key)
@@ -401,6 +392,12 @@ def probe_video_bitrate_kbps(
         res = _run([exe, "-hide_banner", "-nostdin", "-i", video_path], timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
+    if identity is not None and video_file_key(video_path) != identity:
+        return None
+    try:
+        file_size = identity[4] if identity is not None else os.path.getsize(video_path)
+    except OSError:
+        file_size = None
     kbps = parse_ffmpeg_bitrate_kbps(res.stderr or "", file_size_bytes=file_size)
     if cache_key is not None and kbps is not None and kbps > 0:
         with _BITRATE_PROBE_LOCK:
@@ -460,7 +457,7 @@ def encoder_cmd_args(enc: str, quality: int, preset: str | None = None,
         args = ["-c:v", enc, "-usage", "transcoding",
                 "-quality", preset or default_preset(enc),
                 "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]
-        if enc != "av1_amf":
+        if enc == "h264_amf":
             args += ["-qp_b", qp]
         return args
     if enc.endswith("_videotoolbox"):

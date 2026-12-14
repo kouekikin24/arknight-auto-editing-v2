@@ -24,6 +24,7 @@ import gpu_caps
 
 from .common import (
     ExportCancelled,
+    SourceCorruptError,
     _AUDIO_CACHE,
     _CACHE_LOCK,
     _FFmpegPipe,
@@ -36,20 +37,28 @@ from .common import (
     _encode_args,
     _fill_report,
     _hwaccel_input_args,
+    _is_source_corrupt_error_text,
     _kept_frame_ranges,
+    _no_bframes_args,
     _normalize_bitrate_mode,
     _resolve_target_bitrate_kbps,
     _run_ffmpeg_progress,
     check_source_output,
 )
 from .probe import (
+    _CopyStreamIndex,
     _anchor_for,
+    _cfr_anchor_safe,
     _count_tolerance,
     _duration_ok,
     _ffprobe_path,
     _has_audio_stream,
     _index_partial,
+    _mp4_cfr_check,
     _mp4_keyframes,
+    _probe_container_start_sec,
+    _probe_copy_packet_crcs,
+    _probe_copy_stream_index,
     _video_frame_count,
     _video_frame_total,
     keyframe_frames,
@@ -99,14 +108,18 @@ from .legacy_export import (
     _close_video_writer,
     _concat_parts,
     _copy_one_range,
+    _copy_ranges_safe,
     _export_chunks_parallel,
     _export_per_frame,
     _export_ranges_with_ffmpeg_filters,
+    _fps_fraction,
     _mux_audio_for_ranges,
     _open_ffmpeg_pipe_writer,
+    _publish_video_file,
     _run_filter_export,
     _spawn_ffmpeg_pipe,
     _try_copy_export,
+    _verify_legacy_output,
     _write_filter_script,
 )
 from .exact_export import (
@@ -123,12 +136,15 @@ from .exact_export import (
     _verify_exact_video,
 )
 from .dispatch import (
+    _probe_exact_total_frames,
+    verify_export_source,
     export_ranges,
     export_video,
 )
 
 __all__ = [
     "ExportCancelled",
+    "SourceCorruptError",
     "build_exact_clock_from_decoded",
     "check_source_output",
     "ensure_exact_clock_audio",

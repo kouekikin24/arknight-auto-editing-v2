@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Callable
 import concurrent.futures
 import math
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -37,6 +39,15 @@ _ORIG_FORMAT_SEGMENT_EXPORT_REPORT = format_segment_export_report
 class _ExportMixin:
     """整段与分段导出调度混入。"""
 
+    @contextmanager
+    def _checked_export_source(self, video: str, source_digest: str | None):
+        # 预留导出任务后不能切换视频。保护生效后核对打开时的原路径，快照可能在另一处。
+        guard = _resolve_hook("_export_source", _export_source, _ORIG__EXPORT_SOURCE, "editor_session.segments")
+        with guard(video, source_digest) as source:
+            if source_digest is None and not self._preview_source_current():
+                raise ValueError(self._SOURCE_CHANGED)
+            yield source
+
     def _scope_export_error(self) -> str | None:
         if self.battle_scope_path:
             if self._scope_analysis_cancel is not None:
@@ -44,6 +55,11 @@ class _ExportMixin:
             if self.states_array is None or self._analyzed_source_sha256 is None:
                 return "请先对当前录像完成一次成功的战斗范围分析。"
         return None
+
+    def _export_feedback(self, message: str, video_gen: int) -> str:
+        if video_gen != self._video_gen and message == self._SOURCE_CHANGED:
+            return "上次导出期间源文件发生变化，已停止该次导出，已有文件未被覆盖。"
+        return message
 
     def _use_exact_source_export(
         self,
@@ -57,8 +73,6 @@ class _ExportMixin:
         if has_scope:
             return True
         if not auto_16x9:
-            return False
-        if output_path is not None and os.path.splitext(output_path)[1].casefold() != ".mp4":
             return False
         import gpu_caps
 
@@ -96,6 +110,8 @@ class _ExportMixin:
         import analyzer
         import exporter
 
+        if not self._source_ready_for_task():
+            return False
         err_kind: str | None = None
         err_title = ""
         err_msg = ""
@@ -135,6 +151,13 @@ class _ExportMixin:
                     self.pause_segments, self.clip_segments
                 )
                 speeds_snap = [dict(s) for s in self.speed_segments]
+                need_probe_unanalyzed = bool(
+                    not scope_path
+                    and states_arr is None
+                    and not pauses_snap
+                    and not clips_snap
+                    and not speeds_snap
+                )
         if err_kind is not None:
             self._emit(err_kind, err_title, err_msg)
             return False
@@ -159,7 +182,7 @@ class _ExportMixin:
                 if not closing and cancelled_pf and not stale:
                     self._emit("on_export_cancelled", "已取消", "已取消", "导出已取消。")
                 return True
-            return False
+            return not self._source_ready_for_task()
 
         worker_started = False
         try:
@@ -168,8 +191,14 @@ class _ExportMixin:
             if not out_path:
                 return _abort_reserved("on_error", "错误", "请先设置输出路径")
             p["output"] = out_path
-            if scope_path and os.path.splitext(out_path)[1].lower() != ".mp4":
-                return _abort_reserved("on_error", "无法导出", "战斗范围导出使用 MP4，请将输出文件名改为 .mp4。")
+            use_exact = self._use_exact_source_export(p.get("ffmpeg_path"), output_path=out_path)
+            if (scope_path or use_exact) and os.path.splitext(out_path)[1].casefold() != ".mp4":
+                err_ext = (
+                    "战斗范围导出使用 MP4，请将输出文件名改为 .mp4。"
+                    if scope_path
+                    else "16:9 精确导出使用 MP4，请将输出文件名改为 .mp4。"
+                )
+                return _abort_reserved("on_error", "无法导出", err_ext)
             try:
                 exporter.check_source_output(video, out_path)
             except ValueError as exc:
@@ -195,7 +224,6 @@ class _ExportMixin:
                 except OSError as exc:
                     return _abort_reserved("on_error", "错误", f"无法创建输出目录：\n{out_dir}\n{exc}")
 
-            use_exact = self._use_exact_source_export(p.get("ffmpeg_path"), output_path=out_path)
             states = (
                 states_arr if states_arr is not None
                 else np.zeros(total_frames, dtype=np.int8)
@@ -208,15 +236,7 @@ class _ExportMixin:
             except (ValueError, IndexError) as exc:
                 return _abort_reserved("on_error", "无法生成剪辑清单", str(exc))
 
-            with self._state_lock:
-                closing = self._closing
-                cancelled_preflight = self._export_cancel.is_set()
-                if closing or cancelled_preflight:
-                    if self._export_gen == export_gen:
-                        self._export_running = False
-            if closing or cancelled_preflight:
-                if not closing and cancelled_preflight:
-                    self._emit("on_export_cancelled", "已取消", "已取消", "导出已取消。")
+            if _preflight_cancelled():
                 return False
 
             self._pause_io_for_export()
@@ -228,6 +248,7 @@ class _ExportMixin:
             def finish(status: str, ok: bool, title: str, message: str, *, cancelled: bool = False) -> None:
                 with self._state_lock:
                     is_latest = self._export_gen == export_gen
+                    video_gen = self._video_gen
                     if is_latest:
                         self._export_running = False
                     closing = self._closing
@@ -242,7 +263,7 @@ class _ExportMixin:
                     if cancelled:
                         self._emit("on_export_cancelled", status, title, message)
                     else:
-                        self._emit("on_export_finished", status, title, message, ok)
+                        self._emit("on_export_finished", status, title, self._export_feedback(message, video_gen), ok)
 
                 self._run_on_main(_deliver)
 
@@ -302,22 +323,40 @@ class _ExportMixin:
                 try:
                     if self._export_cancel.is_set():
                         raise exporter.ExportCancelled()
-                    with _resolve_hook("_export_source", _export_source, _ORIG__EXPORT_SOURCE, "editor_session.segments")(video, source_digest) as source:
+                    with self._checked_export_source(video, source_digest) as source:
                         if self._export_cancel.is_set():
                             raise exporter.ExportCancelled()
                         exporter.check_source_output(source, out_path)
+                        to_del_eff = to_del
+                        total_eff = total_frames
+                        cached_clock = None
+                        if use_exact:
+                            cache_key = self._pts_cache_key(video)
+                            kept_idx = np.flatnonzero(~np.asarray(to_del_eff, dtype=bool))
+                            need_end = int(kept_idx[-1]) + 1 if kept_idx.size > 0 else 0
+                            cached_clock = self._get_cached_exact_clock(cache_key, need_end)
+                        _post_prog(-1.0, "核对原片完整性…")
+                        checked = exporter.verify_export_source(
+                            source, p.get("ffmpeg_path"), cancel_event=self._export_cancel,
+                            export_audio=p.get("export_audio", True),
+                            _keep_clock=cached_clock is None and os.path.splitext(out_path)[1].lower() == ".mp4",
+                            heartbeat_cb=lambda: self.touch_task_progress("export"),
+                        )
+                        if need_probe_unanalyzed and checked.frames != total_eff:
+                            total_eff = checked.frames
+                            to_del_eff = np.zeros(total_eff, dtype=bool)
+                            if use_exact:
+                                need_end = total_eff
+                                cached_clock = self._get_cached_exact_clock(cache_key, need_end)
+                        self._export_t0 = time.perf_counter()
                         if use_exact:
                             with self._state_lock:
                                 profile = self.profile
                         else:
                             profile = self.ensure_profile(ffmpeg_path=p.get("ffmpeg_path"))
-                        extra_kw: dict[str, Any] = {}
+                        extra_kw: dict[str, Any] = {"_verified_source": checked}
                         if use_exact:
-                            cache_key = self._pts_cache_key(video)
-                            kept_idx = np.flatnonzero(~np.asarray(to_del, dtype=bool))
-                            need_end = int(kept_idx[-1]) + 1 if kept_idx.size > 0 else 0
                             need_audio = bool(p.get("export_audio", True))
-                            cached_clock = self._get_cached_exact_clock(cache_key, need_end)
                             if (
                                 cached_clock is not None
                                 and need_audio
@@ -343,15 +382,15 @@ class _ExportMixin:
                             extra_kw["on_clock_ready"] = _on_clock_ready
                             eff_clock_total = (
                                 min(
-                                    int(total_frames),
+                                    int(total_eff),
                                     max(need_end + 1, exporter._HEAD_PTS_ANOMALY_LIMIT + 1),
                                 )
-                                if (total_frames is not None and total_frames > 0)
-                                else total_frames
+                                if (total_eff is not None and total_eff > 0)
+                                else total_eff
                             )
                             extra_kw["total_frames"] = eff_clock_total
                         written, total = analyzer.export_video(
-                            source, out_path, to_del, fps, p["quality"], prog,
+                            source, out_path, to_del_eff, fps, p["quality"], prog,
                             use_gpu=p.get("export_use_gpu", False),
                             gpu_encoder=p.get("gpu_encoder", ""),
                             ffmpeg_path=p.get("ffmpeg_path"),
@@ -402,6 +441,8 @@ class _ExportMixin:
         *,
         confirm_cb: Callable[[str, str, str], bool] | None = None,
     ) -> bool:
+        if not self._source_ready_for_task():
+            return False
         err_kind: str | None = None
         err_title = ""
         err_msg = ""
@@ -441,6 +482,13 @@ class _ExportMixin:
                     self.pause_segments, self.clip_segments
                 )
                 speeds_snap = [dict(s) for s in self.speed_segments]
+                need_probe_unanalyzed = bool(
+                    not scope_path
+                    and states_arr is None
+                    and not pauses_snap
+                    and not clips_snap
+                    and not speeds_snap
+                )
         if err_kind is not None:
             self._emit(err_kind, err_title, err_msg)
             return False
@@ -465,7 +513,7 @@ class _ExportMixin:
                 if not closing and cancelled_pf and not stale:
                     self._emit("on_segment_export_cancelled", "已取消", "已取消", "分段导出已取消。")
                 return True
-            return False
+            return not self._source_ready_for_task()
 
         worker_launched = False
         try:
@@ -513,21 +561,14 @@ class _ExportMixin:
             if not segs:
                 return _abort_reserved("on_warning", "提示", "当前时间轴没有可导出的有效片段。")
 
-            with self._state_lock:
-                closing = self._closing
-                cancelled_preflight = self._seg_cancel.is_set()
-                if closing or cancelled_preflight:
-                    if self._seg_export_gen == seg_export_gen:
-                        self._seg_running = False
-            if closing or cancelled_preflight:
-                if not closing and cancelled_preflight:
-                    self._emit("on_segment_export_cancelled", "已取消", "已取消", "分段导出已取消。")
+            if _preflight_cancelled():
                 return False
 
             worker_launched = True
             return self._launch_segment_export_worker(
                 video, fps, source_digest, out_dir, segs, p, use_exact,
                 total_frames=total_frames, seg_export_gen=seg_export_gen,
+                probe_unanalyzed_total=need_probe_unanalyzed,
             )
         finally:
             if not worker_launched:
@@ -546,6 +587,7 @@ class _ExportMixin:
         use_exact: bool,
         total_frames: int | None = None,
         seg_export_gen: int | None = None,
+        probe_unanalyzed_total: bool = False,
     ) -> bool:
         import analyzer
         import exporter
@@ -588,6 +630,7 @@ class _ExportMixin:
         def finish(status: str, severity: str, title: str, message: str, *, cancelled: bool = False) -> None:
             with self._state_lock:
                 is_latest = self._seg_export_gen == seg_export_gen
+                video_gen = self._video_gen
                 if is_latest:
                     self._seg_running = False
                 closing = self._closing
@@ -602,28 +645,50 @@ class _ExportMixin:
                 if cancelled:
                     self._emit("on_segment_export_cancelled", status, title, message)
                 else:
-                    self._emit("on_segment_export_finished", status, title, message, severity)
+                    self._emit("on_segment_export_finished", status, title,
+                               self._export_feedback(message, video_gen), severity)
 
             self._run_on_main(_deliver)
 
         def export_all(source: str):
-            total = len(segs)
+            segs_eff = segs
+            total_frames_eff = total_frames
+            shared_clock = None
+            if use_exact:
+                max_end = max(int(e) + 1 for seg in segs_eff for _, e in seg["ranges"])
+                cache_key = self._pts_cache_key(video)
+                shared_clock = self._get_cached_exact_clock(cache_key, max_end)
+            _post_seg_prog(-1.0, "核对原片完整性…")
+            checked = exporter.verify_export_source(
+                source, p.get("ffmpeg_path"), cancel_event=self._seg_cancel,
+                export_audio=p.get("export_audio", True),
+                _keep_clock=shared_clock is None,
+                heartbeat_cb=lambda: self.touch_task_progress("segment_export"),
+            )
+            if probe_unanalyzed_total and checked.frames != total_frames_eff:
+                total_frames_eff = checked.frames
+                seg_label = segs[0]["label"] if segs else "normal"
+                segs_eff = [{"ranges": [(0, checked.frames - 1)], "label": seg_label}]
+                if use_exact:
+                    max_end = checked.frames
+                    shared_clock = self._get_cached_exact_clock(cache_key, max_end)
+            checked.check_ranges(
+                [(int(s), int(e) + 1) for seg in segs_eff for s, e in seg["ranges"]]
+            )
+            self._seg_t0 = time.perf_counter()
+            total = len(segs_eff)
             pad = max(1, len(str(total)))
             jobs = []
-            for index, seg in enumerate(segs, start=1):
+            for index, seg in enumerate(segs_eff, start=1):
                 stem = f"{index:0{pad}d}_{seg['label']}"
                 final_path = os.path.join(out_dir, f"{stem}.mp4")
                 exporter.check_source_output(video, final_path)
                 exporter.check_source_output(source, final_path)
                 jobs.append((seg, stem, final_path))
 
-            shared_clock = None
-            seg_extra_kw: dict[str, Any] = {}
+            seg_extra_kw: dict[str, Any] = {"_verified_source": checked}
             if use_exact:
-                max_end = max(int(e) + 1 for seg in segs for _, e in seg["ranges"])
                 need_audio = bool(p.get("export_audio", True))
-                cache_key = self._pts_cache_key(video)
-                shared_clock = self._get_cached_exact_clock(cache_key, max_end)
                 if shared_clock is not None:
                     if need_audio and not getattr(shared_clock, "audio_probed", False):
                         _post_seg_prog(-1.0, "探测音轨参数…")
@@ -641,6 +706,7 @@ class _ExportMixin:
                         "export_audio": need_audio,
                         "ffmpeg_path": p.get("ffmpeg_path"),
                         "cancel_event": self._seg_cancel,
+                        "_verified_source": checked,
                     }
                     def _on_seg_status(msg: Any) -> None:
                         text = str(msg)
@@ -649,10 +715,10 @@ class _ExportMixin:
                     prep_kw["status_cb"] = _on_seg_status
                     eff_tot = (
                         min(
-                            int(total_frames),
+                            int(total_frames_eff),
                             max(max_end + 1, exporter._HEAD_PTS_ANOMALY_LIMIT + 1),
                         )
-                        if (total_frames is not None and total_frames > 0)
+                        if (total_frames_eff is not None and total_frames_eff > 0)
                         else max(max_end + 1, exporter._HEAD_PTS_ANOMALY_LIMIT + 1)
                     )
                     prep_kw["total_frames"] = eff_tot
@@ -666,7 +732,7 @@ class _ExportMixin:
                         int(b[0]) - (int(a[1]) + 1) >= 900
                         for a, b in zip(seg["ranges"], seg["ranges"][1:])
                     )
-                    for seg in segs
+                    for seg in segs_eff
                     if seg.get("ranges")
                 )
                 if needs_kf_seek and shared_clock is not None:
@@ -717,6 +783,11 @@ class _ExportMixin:
             last_sub_post = [0.0]
             prog_seq = [0]
             lock = threading.Lock()
+            corrupt_err: list[BaseException] = []
+            corrupt_ev = threading.Event()
+            from media_utils import CombinedCancelEvent
+
+            seg_job_cancel = CombinedCancelEvent(self._seg_cancel, corrupt_ev)
 
             prog_seq[0] += 1
             _post_seg_prog(
@@ -729,7 +800,8 @@ class _ExportMixin:
             def export_single(job_item) -> None:
                 nonlocal completed, succeeded
                 job_idx, (seg, stem, final_path) = job_item
-                if self._seg_cancel.is_set():
+                candidate = os.path.join(staging, os.path.basename(final_path))
+                if self._seg_cancel.is_set() or corrupt_ev.is_set():
                     return
                 job_tot = job_totals[job_idx]
                 success = False
@@ -775,7 +847,7 @@ class _ExportMixin:
 
                 try:
                     written, _ = analyzer.export_ranges(
-                        source, final_path, seg["ranges"], fps, p["quality"],
+                        source, candidate, seg["ranges"], fps, p["quality"],
                         progress_cb=_on_job_prog,
                         status_cb=_on_job_status,
                         use_gpu=use_gpu,
@@ -786,16 +858,23 @@ class _ExportMixin:
                         export_audio=p.get("export_audio", True),
                         exact_source_frames=use_exact,
                         source_clock=shared_clock,
-                        cancel_event=self._seg_cancel,
+                        cancel_event=seg_job_cancel,
                         report=rep,
                         bitrate_mode=p.get("bitrate_mode", "quality"),
                         bitrate_mbps=p.get("bitrate_mbps"),
                         **seg_call_kw,
                     )
-                    success = written > 0 and os.path.isfile(final_path) and os.path.getsize(final_path) > 0
+                    success = written == job_tot and os.path.isfile(candidate) and os.path.getsize(candidate) > 0
                     if not success:
                         error_text = "未生成有效输出文件"
                 except exporter.ExportCancelled:
+                    return
+                except exporter.SourceCorruptError as exc:
+                    with lock:
+                        if not corrupt_err:
+                            corrupt_err.append(exc)
+                    corrupt_ev.set()
+                    app_core.error(f"分段 {stem} 检测到源视频损坏，已中止全部分段导出: {exc}", "preview")
                     return
                 except Exception as exc:
                     error_text = str(exc)
@@ -827,8 +906,27 @@ class _ExportMixin:
                     )
                 _post_seg_prog(*done_payload, seq=done_seq)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as executor:
-                list(executor.map(export_single, enumerate(jobs)))
+            with tempfile.TemporaryDirectory(
+                dir=out_dir, prefix="aae_segments_", ignore_cleanup_errors=True
+            ) as staging:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as executor:
+                    list(executor.map(export_single, enumerate(jobs)))
+                if self._seg_cancel.is_set():
+                    raise exporter.ExportCancelled()
+                if corrupt_err:
+                    raise corrupt_err[0]
+                if succeeded != total:
+                    detail = failures[0][1] if failures else "部分分段未完成"
+                    raise RuntimeError(f"分段导出未完成，未替换已有文件。{detail}")
+                # 所有分段先在同一文件系统中完成核验。末段发现源损坏时，前段不能覆盖原有成片。
+                for index, (_, stem, final_path) in enumerate(jobs):
+                    if self._seg_cancel.is_set():
+                        succeeded = index
+                        break
+                    try:
+                        os.replace(os.path.join(staging, os.path.basename(final_path)), final_path)
+                    except OSError as exc:
+                        raise RuntimeError(f"已发布前 {index} 段，写入 {stem} 失败：{exc}") from exc
             encs = [r.get("encoder") for r in seg_reports if r.get("encoder")]
             actual_enc = ", ".join(dict.fromkeys(encs)) if encs else enc
             return succeeded, total, failures, max_w, actual_enc, seg_reports
@@ -839,7 +937,7 @@ class _ExportMixin:
             try:
                 if self._seg_cancel.is_set():
                     raise exporter.ExportCancelled()
-                with _resolve_hook("_export_source", _export_source, _ORIG__EXPORT_SOURCE, "editor_session.segments")(video, source_digest) as source:
+                with self._checked_export_source(video, source_digest) as source:
                     if self._seg_cancel.is_set():
                         raise exporter.ExportCancelled()
                     succeeded, total, failures, max_w, enc, seg_reports = export_all(source)
@@ -852,7 +950,7 @@ class _ExportMixin:
                 return
 
             if self._seg_cancel.is_set():
-                finish("已取消", "info", "已取消", f"分段导出已取消（已完成 {succeeded}/{total}）。", cancelled=True)
+                finish("已取消", "info", "已取消", f"分段导出已取消（已发布 {succeeded}/{total}）。", cancelled=True)
                 return
             status, message, severity = _resolve_hook("format_segment_export_report", format_segment_export_report, _ORIG_FORMAT_SEGMENT_EXPORT_REPORT, "editor_session.segments")(
                 out_dir, succeeded, total, failures, max_w, enc, seg_reports, p, use_exact=use_exact

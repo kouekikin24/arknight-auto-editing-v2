@@ -60,18 +60,26 @@ class EditorSession(_PlaybackMixin, _TimelineMixin, _EditingMixin, _AnalysisMixi
         self.is_playing: bool = False
         self.skip_trimmed: bool = True
         self.preview_speed: str = "1x"
+        self.preview_audio_enabled: bool = True
+        self.preview_audio_volume: int = 80
+        self.has_audio_track: bool | None = None
+        self.audio_auto_muted: bool = False
         self.canvas_wh: tuple[int, int] = (800, 450)
         self._key_hold_active: bool = False
         self._play_ended_at_eof: bool = False
         self._preview_error_msg: str | None = None
+        self._preview_source_key: VideoFileKey | None = None
+        self._preview_stale = False
         self._last_auto_output: str = ""
         self._suggested_output: str = ""
 
         self._io: VideoIOThread | None = None
         self._frame_q: Queue = Queue(maxsize=2)
         self._preview_request: int = 0
+        self._checked_frame_request: int | None = None
         self._skip_segs_cache: list[tuple[int, int]] | None = None
         self._pts_index_cache: tuple[VideoFileKey, PreviewPtsIndex] | None = None
+        self._audio_info_cache: tuple[VideoFileKey, Any] | None = None
         self._exact_clock_cache: tuple[VideoFileKey, Any] | None = None
         self._last_ffmpeg_path: str | None = None
 
@@ -91,11 +99,18 @@ class EditorSession(_PlaybackMixin, _TimelineMixin, _EditingMixin, _AnalysisMixi
         self._state_lock = threading.RLock()
         self._ui_dispatcher: Callable[[Callable[[], None]], None] | None = None
         self._load_gen: int = 0
+        self._video_gen: int = 0
         self._io_swap_gen: int = 0
         self._bitrate_probe_gen: int = 0
+        self._thumb_strip_complete = False
         self._thumb_gen: int = 0
         self._thumb_cancel: threading.Event | None = None
         self._thumb_tracker: Any = None
+        self._wave_gen: int = 0
+        self._wave_cancel: threading.Event | None = None
+        self._wave_tracker: Any = None
+        self._wave_loading: bool = False
+        self._wave_ready_path: str | None = None
         self._analysis_gen: int = 0
         self._export_gen: int = 0
         self._seg_export_gen: int = 0
@@ -233,8 +248,11 @@ class EditorSession(_PlaybackMixin, _TimelineMixin, _EditingMixin, _AnalysisMixi
             if io is not None:
                 self._io = None
                 io.stop_and_quit()
+            thumb_cancel, thumb_tracker = self._detach_thumbnails_locked()
+            wave_cancel, wave_tracker, _wave_loading = self._detach_waveform_locked()
             threads = [t for t in self._active_workers if t.is_alive()]
-        self._cancel_thumbnails()
+        self._stop_detached_thumbnails(thumb_cancel, thumb_tracker, wait=True)
+        self._stop_detached_waveform(wave_cancel, wave_tracker, wait=True)
         deadline = time.monotonic() + max(0.0, float(wait_timeout))
         if io is not None and io.is_alive():
             threads.append(io)

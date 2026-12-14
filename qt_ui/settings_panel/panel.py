@@ -204,6 +204,10 @@ class QtSettingsPanel(
         if hasattr(self, "zoom_anchor_combo"):
             self.zoom_anchor_combo.update()
             self.zoom_anchor_combo.view().viewport().update()
+        if hasattr(self, "_sync_export_button_icons"):
+            self._sync_export_button_icons()
+        if hasattr(self, "seg_hint_lbl"):
+            self.seg_hint_lbl.update()
         self._update_shortcut_rows_palette(pal)
 
     def _build(self) -> None:

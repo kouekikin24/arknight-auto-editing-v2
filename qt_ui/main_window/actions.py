@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import ui_prefs
-from qt_ui.theme import place_popup_near
+from qt_ui.theme import place_popup_near, repolish, vector_icon
 
 from .helpers import _main_helpers, _resolve_hook
 from .osd_popup import OsdStylePopup
@@ -162,7 +164,171 @@ class _ActionsMixin:
         self.session.set_preview_speed(speed_str or "1x")
         if not self._loading_ui:
             ui_prefs.update_ui_prefs(preview_speed=speed_str or "1x")
+        self._sync_audio_ui()
         self._refresh_info_line()
+
+    def _is_audio_auto_muted(self) -> bool:
+        return bool(self._audio_auto_muted_io or (self.session.preview_speed or "1x") != "1x")
+
+    def _sync_audio_ui(self) -> None:
+        if self._cleaned_up or not hasattr(self, "btn_audio"):
+            return
+        pal = self._palette
+        no_track = self._audio_has_track is False
+        muted = not bool(self._audio_enabled)
+        auto_muted = (not no_track) and (not muted) and self._is_audio_auto_muted()
+        vol = max(1, min(100, int(self._audio_volume)))
+        disp_vol = 0 if (no_track or muted) else vol
+
+        if no_track or muted:
+            kind = "vol_mute"
+        elif auto_muted:
+            kind = "vol_pause2a"
+        elif vol < 50:
+            kind = "vol_low"
+        else:
+            kind = "vol_high"
+
+        warn_col = "#F5B041" if pal.get("mode") == "dark" else "#D97706"
+        dis_col = pal.get("disabled_fg", "#686870")
+        if no_track:
+            col = dis_col
+            state = "disabled"
+            tip = "当前视频不含音轨"
+        elif muted:
+            col = pal.get("muted_fg", "#A4A4AE")
+            state = "muted"
+            tip = f"已静音（记住 {vol}%，单击或按 M 恢复）"
+        elif auto_muted:
+            col = warn_col
+            state = "autoMuted"
+            tip = f"变速播放自动临时静音（预设 {vol}%，单击切换静音 / 滚轮调音量）"
+        else:
+            col = pal.get("accent_soft_fg", pal.get("accent", "#4CC2FF"))
+            state = "active"
+            tip = f"预览音频：{vol}%（单击或按 M 静音 / 悬停或滚轮调音量）"
+
+        ico_fn = _resolve_hook("vector_icon", vector_icon)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        if no_track:
+            base_ico = ico_fn(kind, col, 15, dpr=dpr)
+            ico = QIcon()
+            pm = base_ico.pixmap(QSize(15, 15), dpr)
+            ico.addPixmap(pm, QIcon.Mode.Normal)
+            ico.addPixmap(pm, QIcon.Mode.Disabled)
+            self.btn_audio.setIcon(ico)
+        else:
+            self.btn_audio.setIcon(ico_fn(kind, col, 15))
+        self.btn_audio.setEnabled(not no_track)
+        self.btn_audio.setProperty("audioState", state)
+        self.btn_audio.setToolTip(tip)
+        repolish(self.btn_audio)
+        if hasattr(self, "_vol_popup"):
+            self._vol_popup.sync_visual(
+                display_vol=disp_vol,
+                muted=(no_track or muted),
+                auto_muted=auto_muted,
+                pal=pal,
+            )
+
+    def _apply_audio_state(self, *, persist: bool = True) -> None:
+        self._audio_volume = max(1, min(100, int(self._audio_volume)))
+        self.session.set_preview_audio_volume(self._audio_volume)
+        self.session.set_preview_audio_enabled(self._audio_enabled)
+        self._sync_audio_ui()
+        if persist and not self._loading_ui:
+            ui_prefs.update_ui_prefs(
+                preview_audio_enabled=bool(self._audio_enabled),
+                preview_audio_volume=int(self._audio_volume),
+            )
+
+    def toggle_preview_audio_mute(self) -> None:
+        if self._cleaned_up or self._audio_has_track is False:
+            return
+        self._audio_enabled = not bool(self._audio_enabled)
+        if self._audio_enabled and self._audio_volume <= 0:
+            self._audio_volume = 80
+        self._apply_audio_state(persist=True)
+
+    def _on_audio_slider_changed(self, value: int) -> None:
+        if self._cleaned_up or self._audio_has_track is False:
+            return
+        val = max(0, min(100, int(value)))
+        if val == 0:
+            self._audio_enabled = False
+        else:
+            self._audio_volume = val
+            self._audio_enabled = True
+        dragging = hasattr(self, "_vol_popup") and self._vol_popup.is_dragging()
+        self._apply_audio_state(persist=not dragging)
+
+    def _on_audio_slider_released(self) -> None:
+        if self._cleaned_up or self._audio_has_track is False:
+            return
+        if not self._loading_ui:
+            ui_prefs.update_ui_prefs(
+                preview_audio_enabled=bool(self._audio_enabled),
+                preview_audio_volume=int(self._audio_volume),
+            )
+        if (
+            not self._vol_popup_pinned
+            and hasattr(self, "_vol_popup")
+            and hasattr(self, "_vol_hide_timer")
+            and not self.btn_audio.underMouse()
+            and not self._vol_popup.underMouse()
+        ):
+            self._vol_hide_timer.start()
+
+    def _on_audio_wheel_step(self, step: int) -> None:
+        if self._cleaned_up or self._audio_has_track is False:
+            return
+        if step > 0:
+            if not self._audio_enabled:
+                self._audio_enabled = True
+                self._audio_volume = 5
+            else:
+                self._audio_volume = min(100, self._audio_volume + 5)
+        else:
+            if not self._audio_enabled:
+                return
+            nxt = max(0, self._audio_volume - 5)
+            if nxt == 0:
+                self._audio_enabled = False
+            else:
+                self._audio_volume = nxt
+        self._apply_audio_state(persist=True)
+
+    def _on_audio_hover_enter(self) -> None:
+        if self._cleaned_up or self._audio_has_track is False or not hasattr(self, "_vol_popup"):
+            return
+        self._vol_hide_timer.stop()
+        if not self._vol_popup.isVisible():
+            self._sync_audio_ui()
+            self._vol_popup.show_above(self.btn_audio)
+
+    def _on_audio_hover_leave(self) -> None:
+        if self._cleaned_up or self._vol_popup_pinned or not hasattr(self, "_vol_hide_timer"):
+            return
+        self._vol_hide_timer.start()
+
+    def _hide_volume_popup_if_idle(self) -> None:
+        if self._cleaned_up or self._vol_popup_pinned or not hasattr(self, "_vol_popup"):
+            return
+        if self._vol_popup.is_dragging() or self.btn_audio.underMouse() or self._vol_popup.underMouse():
+            return
+        self._vol_popup.hide()
+
+    def _on_audio_popup_toggle(self) -> None:
+        if self._cleaned_up or self._audio_has_track is False or not hasattr(self, "_vol_popup"):
+            return
+        if self._vol_popup.isVisible() and self._vol_popup_pinned:
+            self._vol_popup_pinned = False
+            self._vol_popup.hide()
+        else:
+            self._vol_popup_pinned = True
+            self._vol_hide_timer.stop()
+            self._sync_audio_ui()
+            self._vol_popup.show_above(self.btn_audio)
 
     def _on_speed_params_changed(self) -> None:
         if self._cleaned_up:

@@ -13,9 +13,12 @@ class _SessionBridge(QObject):
     io_output = Signal()
     video_loaded = Signal(object)
     thumbnails_updated = Signal(int, object)
+    waveform_updated = Signal(object)
     pts_index_ready = Signal(object)
     bitrate_probed = Signal(object)
     play_state = Signal(bool)
+    audio_info = Signal(object)
+    audio_auto_muted = Signal(bool)
     frame_ready = Signal(int, object)
     preview_error = Signal(str)
     cursor_changed = Signal(int)
@@ -46,9 +49,12 @@ class _SessionBridge(QObject):
             on_io_output=self.io_output.emit,
             on_video_loaded=self.video_loaded.emit,
             on_thumbnails_updated=self.thumbnails_updated.emit,
+            on_waveform_updated=self.waveform_updated.emit,
             on_pts_index_ready=self.pts_index_ready.emit,
             on_bitrate_probed=self.bitrate_probed.emit,
             on_play_state=self.play_state.emit,
+            on_audio_info=self.audio_info.emit,
+            on_audio_auto_muted=self.audio_auto_muted.emit,
             on_frame=self.frame_ready.emit,
             on_preview_error=self.preview_error.emit,
             on_cursor_changed=self.cursor_changed.emit,

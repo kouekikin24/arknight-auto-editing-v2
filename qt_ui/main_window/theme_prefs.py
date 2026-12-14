@@ -63,6 +63,7 @@ class _ThemePrefsMixin:
         self.btn_prev_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("prev", muted, 10))
         self.btn_next_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("next", muted, 10))
         self._sync_play_button()
+        self._sync_audio_ui()
 
     def _cancel_theme_reveal(self) -> None:
         ov = getattr(self, "_theme_reveal_overlay", None)
@@ -201,6 +202,11 @@ class _ThemePrefsMixin:
         self._invalidate_params_cache()
         self.session.set_preview_speed("1x")
         self.session.set_skip_trimmed(True)
+        self._audio_enabled = True
+        self._audio_volume = 80
+        self.session.set_preview_audio_volume(80)
+        self.session.set_preview_audio_enabled(True)
+        self._sync_audio_ui()
         self._wheel_mode_pref = None
         self._wheel_mode = "zoom"
         self._wheel_directions = ui_commands.resolve_wheel_directions(None)
@@ -225,6 +231,8 @@ class _ThemePrefsMixin:
     def _collect_player_prefs(self) -> dict[str, Any]:
         return {
             "preview_speed": self.speed_combo.currentText() or "1x",
+            "preview_audio_enabled": bool(self._audio_enabled),
+            "preview_audio_volume": int(self._audio_volume),
             "skip_trimmed": bool(self.chk_skip_trimmed.isChecked()),
             "show_frame_overlay": bool(self.chk_show_frame.isChecked()),
             "osd_position": self._osd_position,

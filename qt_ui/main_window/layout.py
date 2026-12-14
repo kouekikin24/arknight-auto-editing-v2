@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtGui import QFont, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -33,7 +33,7 @@ from .helpers import (
     _mk_vline,
     _resolve_hook,
 )
-from .widgets import _CompactSpeedComboBox, _TransportFlowLayout
+from .widgets import _AudioSpeakerButton, _CompactSpeedComboBox, _TransportFlowLayout, _VolumePopup
 
 
 class _LayoutMixin:
@@ -314,6 +314,13 @@ class _LayoutMixin:
         self.session.preview_speed = init_speed
         ctrl_row.add_widget(self.speed_combo)
 
+        self.btn_audio = _AudioSpeakerButton(self._ctrl_bar)
+        ctrl_row.add_widget(self.btn_audio)
+        self._vol_popup = _VolumePopup(self)
+        self._vol_hide_timer = QTimer(self)
+        self._vol_hide_timer.setSingleShot(True)
+        self._vol_hide_timer.setInterval(180)
+
         ctrl_row.add_widget(_mk_vline(self._ctrl_bar), separator=True)
         self.btn_analyze = QPushButton("自动模板分析", self._ctrl_bar)
         ctrl_row.add_widget(self.btn_analyze)
@@ -392,6 +399,17 @@ class _LayoutMixin:
 
         self.btn_play.clicked.connect(self.toggle_play)
         self.speed_combo.currentTextChanged.connect(self._on_preview_speed_changed)
+        self.btn_audio.clicked.connect(self.toggle_preview_audio_mute)
+        self.btn_audio.hover_entered.connect(self._on_audio_hover_enter)
+        self.btn_audio.hover_left.connect(self._on_audio_hover_leave)
+        self.btn_audio.popup_toggle_requested.connect(self._on_audio_popup_toggle)
+        self.btn_audio.wheel_step.connect(self._on_audio_wheel_step)
+        self._vol_popup.slider_value_changed.connect(self._on_audio_slider_changed)
+        self._vol_popup.slider_released.connect(self._on_audio_slider_released)
+        self._vol_popup.wheel_step.connect(self._on_audio_wheel_step)
+        self._vol_popup.hover_entered.connect(self._on_audio_hover_enter)
+        self._vol_popup.hover_left.connect(self._on_audio_hover_leave)
+        self._vol_hide_timer.timeout.connect(self._hide_volume_popup_if_idle)
         self.btn_analyze.clicked.connect(self.start_or_cancel_analysis)
         self.chk_skip_trimmed.toggled.connect(self._on_skip_trimmed_toggled)
         self.chk_show_frame.toggled.connect(self._on_show_frame_toggled)

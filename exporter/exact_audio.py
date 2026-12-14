@@ -12,10 +12,14 @@ import threading
 import time
 from fractions import Fraction
 
+from media_utils import aligned_audio_args
+
 from .common import (
     ExportCancelled,
+    SourceCorruptError,
     _NO_WINDOW,
     _check_export_cancelled,
+    _is_source_corrupt_error_text,
     _resolve_hook,
 )
 
@@ -79,12 +83,12 @@ def _mux_exact_audio(ffmpeg, video_path, video_only, temp_output, ranges, clock,
     channels = _resolve_hook("_probe_audio_channels", _probe_audio_channels, _ORIG_PROBE_AUDIO_CHANNELS)(ffmpeg, video_path, layout)
     frame_bytes = channels * 4
     max_stop = max(stop for _, stop, _ in spans)
-    af = (f'aresample={rate}:async=1:min_comp={tolerance:.12g}:'
-          f'min_hard_comp={tolerance:.12g}:first_pts={origin},'
-          f'aformat=sample_fmts=flt,atrim=end_sample={max_stop}')
+    audio_args = aligned_audio_args(
+        rate, origin, tolerance, after=f'aformat=sample_fmts=flt,atrim=end_sample={max_stop}')
     dec_cmd = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-copyts',
-               '-err_detect', 'explode', '-i', video_path, '-map', '0:a:0', '-vn',
-               '-af', af, '-f', 'f32le', 'pipe:1']
+               '-err_detect', 'explode', '-i', video_path, '-vn',
+               *audio_args,
+               '-ac', str(channels), '-f', 'f32le', 'pipe:1']
     ch_args = (['-ch_layout', layout]
                if (layout and layout in _LAYOUT_CHANNELS) else ['-ac', str(channels)])
     mux_cmd = [ffmpeg, '-y', '-nostdin', '-v', 'error', '-xerror', '-copyts',
@@ -373,6 +377,10 @@ def _stream_audio_mux(dec_cmd, mux_cmd, spans, frame_bytes, frame_count, progres
         mux_log.seek(0)
         dec_msg = dec_log.read().decode('utf-8', errors='replace').strip()
         mux_msg = mux_log.read().decode('utf-8', errors='replace').strip()
+        if _is_source_corrupt_error_text(dec_msg) or _is_source_corrupt_error_text(mux_msg):
+            raise SourceCorruptError(
+                f'源视频音频已损坏或被截断，已中止导出：{(dec_msg or mux_msg)[:300]}'
+            )
         if feed_err:
             raise RuntimeError(f'音频流式剪接失败：{feed_err[0]} | {dec_msg or mux_msg}')
         if dec_rc or dec_msg:

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+from media_utils import ffmpeg_log_line
+
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 _NO_TIMESTAMP = -(1 << 63)
@@ -134,6 +136,7 @@ def verify_decoded_timeline(timeline, log, decoded):
     time_base = duration = None
     mismatch = None
     for line in log:
+        line = ffmpeg_log_line(line)
         if _FFMPEG_ERROR.match(line):
             raise ValueError(line.decode(errors='replace').strip()[:300])
         if not line.startswith(b'[Parsed_showinfo_'):

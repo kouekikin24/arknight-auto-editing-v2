@@ -8,6 +8,7 @@ import os
 
 import numpy as np
 
+from media_utils import preview_end_seconds, relative_pts_seconds
 from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X, FRAME_TYPE_2X
 
 from .models import MANUAL_EDIT_SOURCES, _resolve_hook
@@ -39,20 +40,16 @@ class _TimelineMixin:
             pts = getattr(tl, "pts", None)
             tb_info = _resolve_hook("_resolve_time_base_ratio", _resolve_time_base_ratio, _ORIG__RESOLVE_TIME_BASE_RATIO, "editor_session.segments")(getattr(tl, "time_base", None))
             if pts is not None and tb_info is not None and len(pts) > 0:
-                has_ratio, num, den, tb_float = tb_info
                 try:
                     idx = max(0, min(int(frame_idx), len(pts) - 1))
-                    delta = int(pts[idx]) - int(pts[0])
-                    if has_ratio:
-                        sec = float(delta * num) / float(den)
-                    else:
-                        sec = float(delta) * tb_float
                 except (OverflowError, TypeError, ValueError):
                     return None
-                if math.isfinite(sec) and 0.0 <= sec <= 1e9:
-                    return sec
+                return relative_pts_seconds(pts, idx, tb_info=tb_info)
             return None
-        pts_idx = self.preview_pts_index()
+        return self._preview_pts_seconds(self.preview_pts_index(), frame_idx)
+
+    @staticmethod
+    def _preview_pts_seconds(pts_idx: Any, frame_idx: int) -> float | None:
         if pts_idx is not None:
             pts = getattr(pts_idx, "pts", None)
             tb_ms = getattr(pts_idx, "time_base_ms", None)
@@ -67,55 +64,24 @@ class _TimelineMixin:
                     if not math.isfinite(tb_val) or tb_val <= 0.0:
                         return None
                     idx = max(0, min(int(frame_idx), len(pts) - 1))
-                    sec = float(int(pts[idx]) - int(pts[0])) * tb_val / 1000.0
                 except (OverflowError, TypeError, ValueError):
                     return None
-                if math.isfinite(sec) and 0.0 <= sec <= 1e9:
-                    return sec
+                return relative_pts_seconds(pts, idx, tb_ms=tb_val)
         return None
 
-    def _preview_total_duration_seconds(self) -> float | None:
-        """基于 preview_pts_index() 计算常规预览总时长（优先末帧真实停留时长）。"""
-        pts_idx = self.preview_pts_index()
+    def _preview_total_duration_seconds(self, pts_idx: Any = None) -> float | None:
+        """用同一份预览索引计算总时长，优先使用末帧真实停留时长。"""
+        if pts_idx is None:
+            pts_idx = self.preview_pts_index()
         if pts_idx is None:
             return None
         pts = getattr(pts_idx, "pts", None)
         if not pts:
             return None
-        first_s = self._pts_time_seconds(0)
-        last_s = self._pts_time_seconds(len(pts) - 1)
-        if first_s is None or last_s is None:
+        last_s = self._preview_pts_seconds(pts_idx, len(pts) - 1)
+        if last_s is None:
             return None
-        last_dur_ms = getattr(pts_idx, "last_duration_ms", None)
-        if (
-            last_dur_ms is not None
-            and not isinstance(last_dur_ms, bool)
-            and isinstance(last_dur_ms, (int, float))
-        ):
-            try:
-                dur_f = float(last_dur_ms)
-            except (OverflowError, TypeError, ValueError):
-                dur_f = float("nan")
-            if math.isfinite(dur_f) and dur_f > 0.0:
-                tot = last_s + dur_f / 1000.0
-                if math.isfinite(tot) and 0.0 <= tot <= 1e9:
-                    return tot
-        track_sec = getattr(pts_idx, "track_duration_sec", None)
-        if (
-            track_sec is not None
-            and not isinstance(track_sec, bool)
-            and isinstance(track_sec, (int, float))
-        ):
-            try:
-                track_f = float(track_sec)
-            except (OverflowError, TypeError, ValueError):
-                track_f = float("nan")
-            if math.isfinite(track_f) and last_s <= track_f <= 1e9:
-                return track_f
-        fps = self._valid_fps()
-        tail_dt = 1.0 / fps if fps is not None else 0.0
-        tot_s = last_s + tail_dt
-        return tot_s if math.isfinite(tot_s) and 0.0 <= tot_s <= 1e9 else None
+        return preview_end_seconds(pts_idx, last_s, self._valid_fps())
 
     def time_text(self) -> str:
         cur = self.preview_cursor()

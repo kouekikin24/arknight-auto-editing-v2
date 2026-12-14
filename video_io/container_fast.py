@@ -605,7 +605,7 @@ def _fast_parse_mkv_tracks(buf: bytes) -> tuple[int, int | None] | None:
                         has_bad = True
                     elif fs == 8 and struct.unpack(">d", val_slice)[0] != 1.0:
                         has_bad = True
-                    elif fs not in (0, 4, 8):
+                    elif fs not in (4, 8):
                         has_bad = True
                 elif fid == 0xB9:  # FlagEnabled
                     flag_enabled = int.from_bytes(val_slice, "big") if fs > 0 else 0

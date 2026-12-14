@@ -1,9 +1,14 @@
-# 仓库文本与代码文件统一 LF，二进制文件保持原样
+# 行尾策略（D-004 / D-043：全仓源码统一 LF）
+#
+# 以 * -text 避免意外转换二进制或外部文件；仓库内所有代码与文档统一声明 eol=lf。
 * -text
 
+# —— 仓库文本与代码文件：统一 LF ——
 /.gitattributes text eol=lf
 /.gitignore text eol=lf
+/AGENTS.md text eol=lf
 /CHANGELOG.md text eol=lf
+/BASELINE.md text eol=lf
 /LICENSE text eol=lf
 /README.md text eol=lf
 /arknight.spec text eol=lf
@@ -24,12 +29,17 @@
 /source_guard.py text eol=lf
 /ui_commands.py text eol=lf
 /ui_prefs.py text eol=lf
+.githooks/* text eol=lf
+docs/** text eol=lf
+eval/** text eol=lf
 tools/** text eol=lf
+tests/** text eol=lf
 qt_ui/** text eol=lf
 video_io/** text eol=lf
 exporter/** text eol=lf
 editor_session/** text eol=lf
 
+# —— 二进制 ——
 *.png binary
 *.jpg binary
 *.mp4 binary

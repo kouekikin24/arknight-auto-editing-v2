@@ -268,6 +268,61 @@ QPushButton[role="primary"]:disabled {{
     color: {p['disabled_fg']};
     border-color: {p['disabled_border']};
 }}
+QPushButton[audioBtn="true"] {{
+    padding: 0px;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: {p['mh']}px;
+    border-radius: {p['r_md']}px;
+    background-color: {p['ctrl_bg']};
+    border: {p['bw']}px solid {p['ctrl_border']};
+}}
+QPushButton[audioBtn="true"]:hover {{
+    background-color: {p['ctrl_hover']};
+}}
+QPushButton[audioBtn="true"][audioState="active"] {{
+    background-color: {p['accent_soft_bg']};
+    border-color: {p['accent_soft_border']};
+}}
+QPushButton[audioBtn="true"][audioState="active"]:hover {{
+    background-color: {p['accent_soft_hover']};
+    border-color: {p['accent']};
+}}
+QPushButton[audioBtn="true"][audioState="autoMuted"] {{
+    background-color: {p['ctrl_bg']};
+    border-color: {'#F5B041' if p.get('mode') == 'dark' else '#D97706'};
+}}
+QPushButton[audioBtn="true"][audioState="autoMuted"]:hover {{
+    background-color: {p['ctrl_hover']};
+}}
+QPushButton[audioBtn="true"]:disabled {{
+    background-color: {p['disabled_bg']};
+    border-color: {p['disabled_border']};
+}}
+QFrame[volPopupCard="true"] {{
+    background-color: {p['raised_bg']};
+    border: {p['bw']}px solid {p['raised_border']};
+    border-radius: {p['r_pop']}px;
+}}
+QPushButton[role="accentSoft"] {{
+    background-color: {p['accent_soft_bg']};
+    color: {p['accent_soft_fg']};
+    border: {p['bw']}px solid {p['accent_soft_border']};
+    font-weight: 400;
+}}
+QPushButton[role="accentSoft"]:hover {{
+    background-color: {p['accent_soft_hover']};
+    border-color: {p['accent']};
+}}
+QPushButton[role="accentSoft"]:pressed {{
+    background-color: {p['accent_soft_pressed']};
+    border-color: {p['accent']};
+}}
+QPushButton[role="accentSoft"]:disabled {{
+    background-color: {p['disabled_bg']};
+    color: {p['disabled_fg']};
+    border-color: {p['disabled_border']};
+}}
 QPushButton[role="danger"] {{
     background-color: {p['danger']};
     color: {p['danger_fg']};
@@ -798,6 +853,43 @@ QSlider::sub-page:horizontal:disabled {{
 QSlider::handle:horizontal:disabled {{
     background-color: {p['disabled_bg']};
     border-color: {p['disabled_fg']};
+}}
+QSlider::groove:vertical {{
+    border: none;
+    width: 4px;
+    background-color: {p['tray_bg']};
+    border-radius: 2px;
+}}
+QSlider::sub-page:vertical {{
+    background-color: {p['tray_bg']};
+    border-radius: 2px;
+}}
+QSlider::add-page:vertical {{
+    background-color: {p['accent']};
+    border-radius: 2px;
+}}
+QSlider[volState="autoMuted"]::add-page:vertical {{
+    background-color: {'#F5B041' if p.get('mode') == 'dark' else '#D97706'};
+}}
+QSlider[volState="muted"]::add-page:vertical {{
+    background-color: {p['muted_fg']};
+}}
+QSlider::handle:vertical {{
+    width: 10px;
+    height: 10px;
+    margin: 0px -5px;
+    border-radius: 7px;
+    background-color: {p['raised_bg']};
+    border: 2px solid {p['accent']};
+}}
+QSlider::handle:vertical:hover {{
+    border-color: {p['accent_hover']};
+}}
+QSlider[volState="autoMuted"]::handle:vertical {{
+    border-color: {'#F5B041' if p.get('mode') == 'dark' else '#D97706'};
+}}
+QSlider[volState="muted"]::handle:vertical {{
+    border-color: {p['muted_fg']};
 }}
 QCheckBox {{
     spacing: 6px;

@@ -7,6 +7,7 @@
 内部按职责拆分为：
   - common.py         公共常量、PreviewPtsIndex、video_file_key 与辅助函数
   - container_fast.py 纯 Python MP4 moov / MKV EBML 预览 PTS 快速建表
+  - audio.py          预览音频引擎（FFmpeg PCM + winmm.dll + 3B 跨暂停预热）
   - pts_index.py      FFmpeg framecrc 兜底、首尾帧探针与 PTS 索引编排
   - seek.py           PTS 校验精准 seek、首帧偏移校准与顺抓验证
   - prefetch.py       6B-Chain 备胎句柄连环预读后台工人
@@ -24,6 +25,19 @@ import cv2
 import app_core
 from source_guard import protect_source
 
+from .audio import (
+    AudioProbeInfo,
+    PreviewAudioController,
+    WAVEFORM_BIN_HZ,
+    WAVEFORM_MAX_DURATION_SEC,
+    WAVEFORM_SAMPLE_RATE,
+    WaveformData,
+    clamp_volume,
+    extract_audio_waveform,
+    probe_audio_stream,
+    scale_pcm_s16le,
+    volume_to_gain,
+)
 from .common import (
     CMD_PLAY,
     CMD_QUIT,
@@ -100,6 +114,7 @@ from .seek import (
 from .thread import VideoIOThread
 
 __all__ = [
+    "AudioProbeInfo",
     "CMD_PLAY",
     "CMD_QUIT",
     "CMD_SEEK",
@@ -107,8 +122,11 @@ __all__ = [
     "CMD_SET_TOTAL",
     "CMD_SOURCE_TIMELINE",
     "CMD_STOP",
+    "PreviewAudioController",
     "PreviewPtsIndex",
     "VideoFileKey",
     "VideoIOThread",
+    "WaveformData",
+    "extract_audio_waveform",
     "video_file_key",
 ]

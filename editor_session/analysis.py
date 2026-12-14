@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any, Callable, Iterable
 import threading
 
 import cv2
 
-from source_guard import protect_source
+from media_utils import protected_video_read
+from source_guard import SourceGuardError, protect_source
 from video_io import CMD_SET_TOTAL, CMD_SOURCE_TIMELINE
 import app_core
 
@@ -108,12 +108,15 @@ class _AnalysisMixin:
             if self._analysis_cancel is None and self._scope_analysis_cancel is None:
                 return False
             self._discard_scope_analysis()
+            video_gen, analysis_gen = self._video_gen, self._analysis_gen
             closing = self._closing
             if not closing:
                 self._preview_error_msg = "分析已取消"
         if not closing:
             self._emit("on_preview_error", "分析已取消")
             self._emit("on_analysis_cancelled")
+            # 工作线程可能已把提交排入主线程队列，取消后不会再进入其异常分支。
+            self._run_on_main(lambda: self._restore_base_track(video_gen, analysis_gen))
         return True
 
     def _run_analysis_core(
@@ -212,6 +215,8 @@ class _AnalysisMixin:
         import matcher
         import pipeline
 
+        if not self._source_ready_for_task():
+            return False
         with self._state_lock:
             if (self._closing or self._analysis_cancel is not None
                     or self._scope_analysis_cancel is not None
@@ -220,20 +225,23 @@ class _AnalysisMixin:
             scope_path, video, source_io = (
                 self.battle_scope_path, self.video_path, self._io
             )
+            source_key = self._preview_source_key
             fps = self._valid_fps() or 30.0
             self._analysis_gen += 1
             analysis_gen = self._analysis_gen
-            load_gen = self._load_gen
+            video_gen = self._video_gen
             self._preview_error_msg = None
             cancel = threading.Event()
             self._analysis_cancel = cancel
             old_thumb_cancel, old_thumb_tracker = self._detach_thumbnails_locked()
+            old_wave_cancel, old_wave_tracker, wave_was_loading = self._detach_waveform_locked()
             was_playing = False
             cur_cursor = 0
             if scope_path:
                 self._scope_analysis_cancel = cancel
                 self._analyzed_source_sha256 = None
                 self._scope_ranges = None
+                self._wave_ready_path = None
                 self._undo_stack.clear()
                 self._redo_stack.clear()
                 self._drag_start_snapshot = None
@@ -248,12 +256,15 @@ class _AnalysisMixin:
                 cur_cursor = self.preview_cursor()
 
         self._stop_detached_thumbnails(old_thumb_cancel, old_thumb_tracker)
+        self._stop_detached_waveform(old_wave_cancel, old_wave_tracker)
+        if wave_was_loading:
+            self._emit("on_waveform_updated", None)
 
         def is_current() -> bool:
             with self._state_lock:
                 return (
                     not self._closing
-                    and self._load_gen == load_gen
+                    and self._video_gen == video_gen
                     and self._analysis_gen == analysis_gen
                     and self.video_path == video
                     and self.battle_scope_path == scope_path
@@ -263,6 +274,10 @@ class _AnalysisMixin:
         def check_cancelled() -> None:
             if self._closing or cancel.is_set():
                 raise _ScopeAnalysisCancelled()
+
+        def can_deliver() -> bool:
+            # 这里已在主线程。换源时必须在释放取消令牌前通知 UI 丢弃分析。
+            return is_current() and (bool(scope_path) or self._preview_source_current(on_main=True))
 
         def _release_cancel() -> None:
             with self._state_lock:
@@ -280,8 +295,9 @@ class _AnalysisMixin:
 
         def show_failure(exc: Exception) -> None:
             _release_cancel()
+            self._restore_base_track(video_gen, analysis_gen)
             err_msg = f"分析失败：\n{exc}"
-            if not scope_path:
+            if not scope_path and not isinstance(exc, SourceGuardError):
                 err_msg += "\n\n可改回「OpenCV（兼容回退）」+「cv2 直算」后重试。"
             app_core.error(err_msg, "preview")
             with self._state_lock:
@@ -293,7 +309,10 @@ class _AnalysisMixin:
             dispatched = False
             try:
                 check_cancelled()
-                with _resolve_hook("protect_source", protect_source, _ORIG_PROTECT_SOURCE)(video) if scope_path else nullcontext(video) as source:
+                guard = (_resolve_hook("protect_source", protect_source, _ORIG_PROTECT_SOURCE)(video)
+                         if scope_path else protected_video_read(video, source_key))
+                with guard as source:
+                    check_cancelled()
                     (
                         digest, ranges, configs, res, resolved_decode,
                         decode_label, _will_auto_16x9, profile, ffmpeg_path,
@@ -419,7 +438,7 @@ class _AnalysisMixin:
                                 committed = True
 
                             try:
-                                if not is_current():
+                                if not can_deliver():
                                     return
                                 self._finish_analysis(
                                     states, diffs, pauses, speeds,
@@ -441,11 +460,14 @@ class _AnalysisMixin:
                     else:
                         _release_cancel()
             except (_ScopeAnalysisCancelled, analyzer.AnalysisCancelled):
+                owned = is_current()
                 _release_cancel()
+                if owned:
+                    self._run_on_main(lambda: self._restore_base_track(video_gen, analysis_gen))
                 return
             except Exception as exc:
                 def _fail(err: Exception = exc) -> None:
-                    if is_current():
+                    if can_deliver():
                         show_failure(err)
                     else:
                         _release_cancel()
@@ -549,6 +571,8 @@ class _AnalysisMixin:
             )
             if self.battle_scope_path:
                 self._source_timeline = source_timeline
+            had_no_frames = self.total_frames <= 0 and new_total > 0
+            cursor_clamped = new_total > 0 and not 0 <= self.current_frame_idx < new_total
             if new_total > 0:
                 self.total_frames = new_total
                 self.current_frame_idx = max(0, min(self.current_frame_idx, self.total_frames - 1))
@@ -586,13 +610,10 @@ class _AnalysisMixin:
             on_state_committed()
         self._emit_undo_changed()
         if has_io:
-            if source_timeline is not None:
-                if was_playing:
-                    self._send_play(cur_idx)
-                else:
-                    self.seek(cur_idx)
-            elif was_playing:
+            if was_playing:
                 self._send_play(cur_idx)
+            elif source_timeline is not None or cursor_clamped or had_no_frames:
+                self.seek(cur_idx)
         self._emit("on_pause_selected", None, "")
         self._emit("on_pause_counts", pauses_snap)
         self._emit("on_perf_updated", st)

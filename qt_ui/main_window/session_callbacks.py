@@ -23,9 +23,12 @@ class _SessionCallbacksMixin:
         b.io_output.connect(self._on_io_output)
         b.video_loaded.connect(self._on_video_loaded)
         b.thumbnails_updated.connect(self._on_thumbnails_updated)
+        b.waveform_updated.connect(self._on_waveform_updated)
         b.pts_index_ready.connect(self._on_pts_index_ready)
         b.bitrate_probed.connect(self._on_bitrate_probed)
         b.play_state.connect(self._on_play_state)
+        b.audio_info.connect(self._on_audio_info)
+        b.audio_auto_muted.connect(self._on_audio_auto_muted)
         b.frame_ready.connect(self._on_frame_ready)
         b.preview_error.connect(self._on_preview_error)
         b.cursor_changed.connect(self._on_cursor_changed)
@@ -50,6 +53,22 @@ class _SessionCallbacksMixin:
         b.warning_msg.connect(self._on_warning_msg)
         b.error_msg.connect(self._on_error_msg)
         b.invoke_on_main.connect(self._on_invoke_on_main, Qt.ConnectionType.QueuedConnection)
+
+    def _on_audio_info(self, has_audio: Any) -> None:
+        if self._cleaned_up:
+            return
+        self._audio_has_track = None if has_audio is None else bool(has_audio)
+        if self._audio_has_track is False:
+            self._vol_popup_pinned = False
+            if hasattr(self, "_vol_popup"):
+                self._vol_popup.hide()
+        self._sync_audio_ui()
+
+    def _on_audio_auto_muted(self, auto_muted: bool) -> None:
+        if self._cleaned_up:
+            return
+        self._audio_auto_muted_io = bool(auto_muted)
+        self._sync_audio_ui()
 
     def _on_warning_msg(self, title: str, msg: str) -> None:
         if self._suppress_task_modal():
@@ -90,14 +109,16 @@ class _SessionCallbacksMixin:
         return False
 
     def _on_frame_ready(self, frame_idx: int, rgb: Any) -> None:
-        if self._cleaned_up:
+        if self._cleaned_up or self.session._preview_stale:
             return
         pts_changed = self._sync_preview_pts_index()
         if rgb is not None:
             self.video_canvas.set_frame_rgb(rgb, frame_idx, self.session.total_frames)
         else:
             self.video_canvas.set_frame_counter(frame_idx, self.session.total_frames)
-        self._refresh_canvas_osd_context(frame_idx)
+        if pts_changed or getattr(self, "_last_osd_ctx_frame", None) != frame_idx:
+            self._refresh_canvas_osd_context(frame_idx)
+            self._last_osd_ctx_frame = frame_idx
         if pts_changed:
             self.lbl_time.setText(self.session.time_text())
 
@@ -121,6 +142,7 @@ class _SessionCallbacksMixin:
             canvas.cancel_active_drag()
         self.video_canvas.clear_frame()
         self.timeline.clear_thumbnails()
+        self.timeline.clear_waveform()
         self.timeline.set_video_label(os.path.basename(path) if path else "")
         self.timeline.set_video_meta(
             int(info.get("total_frames") or 0),
@@ -135,6 +157,7 @@ class _SessionCallbacksMixin:
         self._status_override = ""
         self._invalidate_params_cache()
         cursor = self.session.preview_cursor()
+        self._last_osd_ctx_frame = None
         self.video_canvas.set_frame_counter(cursor, self.session.total_frames)
         self.lbl_time.setText(self.session.time_text())
         self._sync_jump_box()
@@ -156,6 +179,14 @@ class _SessionCallbacksMixin:
         qimg = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         self.timeline.set_thumbnail_at(int(ts_ms), qimg)
 
+    def _on_waveform_updated(self, waveform: Any) -> None:
+        if self._cleaned_up:
+            return
+        if waveform is None:
+            self.timeline.clear_waveform()
+        else:
+            self.timeline.set_waveform(waveform)
+
     def _on_timeline_viewport_thumbs(self, timestamps_sec: Any, precise: bool) -> None:
         if self._cleaned_up:
             return
@@ -173,10 +204,12 @@ class _SessionCallbacksMixin:
                 self.session.total_frames,
                 sess_fps,
                 self.session._source_timeline,
+                preserve_view=True,
             )
         eff_idx = self.session.preview_pts_index()
         self.timeline.set_preview_pts_index(eff_idx)
         cursor = self.session.preview_cursor()
+        self._last_osd_ctx_frame = None
         self.timeline.set_current_frame(cursor)
         self.video_canvas.set_frame_counter(cursor, self.session.total_frames)
         self._refresh_canvas_osd_context(cursor)
@@ -237,6 +270,9 @@ class _SessionCallbacksMixin:
     def _on_preview_error(self, msg: str) -> None:
         if self._cleaned_up:
             return
+        if self.session._preview_stale:
+            self.video_canvas.clear_frame()
+            self._last_osd_ctx_frame = None
         self._status_override = ""
         self.lbl_info.setText(str(msg or "预览异常"))
         if self.lbl_info.property("role") != "danger":
@@ -259,6 +295,7 @@ class _SessionCallbacksMixin:
             self.timeline.ensure_pointer_visible()
         self.video_canvas.set_frame_counter(idx, self.session.total_frames)
         self._refresh_canvas_osd_context(idx)
+        self._last_osd_ctx_frame = idx
         self.lbl_time.setText(self.session.time_text())
         self._refresh_info_line()
 
@@ -285,6 +322,7 @@ class _SessionCallbacksMixin:
             self.session.clip_segments,
         )
         cursor = self.session.preview_cursor()
+        self._last_osd_ctx_frame = None
         self.timeline.set_current_frame(cursor)
         self.video_canvas.set_frame_counter(cursor, self.session.total_frames)
         self._invalidate_params_cache()
@@ -339,8 +377,8 @@ class _SessionCallbacksMixin:
     def _refresh_info_line(self) -> None:
         if self._status_override and self.session._preview_error_msg == "分析已取消":
             self.session._preview_error_msg = None
-        if self.session._preview_error_msg:
-            text = self.session._preview_error_msg
+        if self.session._preview_stale or self.session._preview_error_msg:
+            text = self.session._SOURCE_CHANGED if self.session._preview_stale else self.session._preview_error_msg
             role = "danger"
         elif self._status_override:
             text = self._status_override

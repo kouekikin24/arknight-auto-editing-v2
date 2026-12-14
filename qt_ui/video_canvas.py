@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QRegion,
     QResizeEvent,
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
@@ -102,6 +103,11 @@ class VideoCanvas(QWidget):
         self._osd_extra_margins: tuple[int, int, int, int] = (0, 0, 2, 2)
         self._osd_path_cache: dict[tuple[Any, ...], QPainterPath] = {}
         self._osd_stroke_layer_cache: tuple[tuple[Any, ...], QImage] | None = None
+        self._layout_cache_key: tuple[Any, ...] | None = None
+        self._clip_cache_key: tuple[int, int, float] | None = None
+        self._clip_path_cache: QPainterPath | None = None
+        self._clip_region_cache: QRegion | None = None
+        self._clip_corner_rects: tuple[QRect, ...] = ()
         self._frame_idx: int = 0
         self._total_frames: int = 0
         self._drag_active: bool = False
@@ -166,6 +172,7 @@ class VideoCanvas(QWidget):
         self._osd_seg_state = None
         self._osd_path_cache.clear()
         self._osd_stroke_layer_cache = None
+        self._layout_cache_key = None
         self._video_rect = QRect()
         self._osd_rect = QRect()
         self.update()
@@ -355,9 +362,32 @@ class VideoCanvas(QWidget):
     def _recompute_rects(self) -> None:
         cw, ch = self.width(), self.height()
         if self._qimage is None or self._frame_w <= 0 or self._frame_h <= 0 or cw <= 0 or ch <= 0:
+            self._layout_cache_key = None
             self._video_rect = QRect()
             self._osd_rect = QRect()
             return
+        layout_key = (
+            cw,
+            ch,
+            self._frame_w,
+            self._frame_h,
+            self._osd_enabled,
+            self._osd_position,
+            self._osd_x_pct,
+            self._osd_y_pct,
+            self._osd_font_size,
+            self._osd_backdrop,
+            self._osd_format,
+            self._osd_font_weight,
+            self._osd_lock_width,
+            self._frame_idx,
+            self._total_frames,
+            self._osd_frame_time_sec if self._osd_format == "cur_time" else None,
+            self._osd_seg_state if self._osd_format == "cur_state" else None,
+        )
+        if layout_key == self._layout_cache_key and self._video_rect.isValid():
+            return
+        self._layout_cache_key = layout_key
         scale = min(cw / self._frame_w, ch / self._frame_h)
         vw = max(1, min(cw, int(round(self._frame_w * scale))))
         vh = max(1, min(ch, int(round(self._frame_h * scale))))
@@ -467,26 +497,117 @@ class VideoCanvas(QWidget):
         self.video_dropped.emit(chosen)
         event.acceptProposedAction()
 
+    def _rounded_clip_geometry(
+        self,
+        w: int,
+        h: int,
+        inner_r: float,
+    ) -> tuple[QPainterPath, QRegion | None, tuple[QRect, ...]]:
+        key = (w, h, inner_r)
+        if self._clip_cache_key == key and self._clip_path_cache is not None:
+            return self._clip_path_cache, self._clip_region_cache, self._clip_corner_rects
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(QRectF(0.0, 0.0, float(w), float(h)), inner_r, inner_r)
+        c = int(math.ceil(inner_r)) + 2
+        if w > 2 * c and h > 2 * c:
+            region = (
+                QRegion(QRect(0, c, w, h - 2 * c))
+                + QRegion(QRect(c, 0, w - 2 * c, c))
+                + QRegion(QRect(c, h - c, w - 2 * c, c))
+            )
+            corners = (
+                QRect(0, 0, c, c),
+                QRect(w - c, 0, c, c),
+                QRect(0, h - c, c, c),
+                QRect(w - c, h - c, c, c),
+            )
+        else:
+            region = None
+            corners = ()
+        self._clip_cache_key = key
+        self._clip_path_cache = clip_path
+        self._clip_region_cache = region
+        self._clip_corner_rects = corners
+        return clip_path, region, corners
+
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        lw, lh = self.width(), self.height()
         inner_r = float(max(1, STYLE_METRICS["radius_lg"] - STYLE_METRICS["border_width"]))
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(QRectF(self.rect()), inner_r, inner_r)
-        painter.setClipPath(clip_path)
+        clip_path, region, corners = self._rounded_clip_geometry(lw, lh, inner_r)
         stage_col = _parse_color(self._pal.get("stage_bg") or self._pal.get("video_bg"), QColor("#121316"))
-        painter.fillRect(self.rect(), stage_col)
 
         if self._qimage is not None and self._video_rect.isValid():
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawImage(self._video_rect, self._qimage)
-            if self._osd_enabled and self._osd_rect.isValid():
-                self._paint_osd(painter)
+            vr = self._video_rect
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            exp_w = max(1, round(vr.width() * dpr))
+            exp_h = max(1, round(vr.height() * dpr))
+            is_1to1 = abs(self._frame_w - exp_w) <= 2 and abs(self._frame_h - exp_h) <= 2
+            target_dpr = dpr if is_1to1 else 1.0
+            if abs(self._qimage.devicePixelRatio() - target_dpr) > 1e-4:
+                self._qimage.setDevicePixelRatio(target_dpr)
+
+            if region is not None:
+                painter.setClipRegion(region)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                if vr.x() > 0:
+                    painter.fillRect(QRect(0, 0, min(lw, vr.x() + 3), lh), stage_col)
+                rx = max(0, min(vr.right() - 2, lw - 3))
+                if rx < lw:
+                    painter.fillRect(QRect(rx, 0, lw - rx, lh), stage_col)
+                if vr.y() > 0:
+                    painter.fillRect(QRect(0, 0, lw, min(lh, vr.y() + 3)), stage_col)
+                by = max(0, min(vr.bottom() - 2, lh - 3))
+                if by < lh:
+                    painter.fillRect(QRect(0, by, lw, lh - by), stage_col)
+                if is_1to1:
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                    painter.drawImage(QPoint(vr.x(), vr.y()), self._qimage)
+                else:
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    painter.drawImage(vr, self._qimage)
+
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                for cr in corners:
+                    painter.save()
+                    painter.setClipRect(cr)
+                    painter.setClipPath(clip_path, Qt.ClipOperation.IntersectClip)
+                    painter.fillRect(cr, stage_col)
+                    if cr.intersects(vr):
+                        if is_1to1:
+                            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                            painter.drawImage(QPoint(vr.x(), vr.y()), self._qimage)
+                        else:
+                            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                            painter.drawImage(vr, self._qimage)
+                    painter.restore()
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                if self._osd_enabled and self._osd_rect.isValid():
+                    painter.setClipPath(clip_path)
+                    self._paint_osd(painter)
+            else:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                painter.setClipPath(clip_path)
+                painter.fillRect(self.rect(), stage_col)
+                if is_1to1:
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                    painter.drawImage(QPoint(vr.x(), vr.y()), self._qimage)
+                else:
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    painter.drawImage(vr, self._qimage)
+                if self._osd_enabled and self._osd_rect.isValid():
+                    self._paint_osd(painter)
         else:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            painter.setClipPath(clip_path)
+            painter.fillRect(self.rect(), stage_col)
             self._paint_empty_card(painter)
 
         if self._drag_active:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setClipPath(clip_path)
             dpr = max(1.0, float(self.devicePixelRatioF()))
             drag_pw = snap_pen_width(3.0, dpr)
             half = drag_pw * 0.5

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+import numpy as np
+
 from pause_rules import boundary_mode
 
 from .models import MANUAL_EDIT_SOURCES, _resolve_hook
@@ -297,11 +299,20 @@ class _EditingMixin:
 
         for seg in self.pause_segments:
             if seg["id"] == seg_id:
-                self._push_undo_snapshot()
+                old_mode = seg.get("mode")
+                old_src = seg.get("edit_source")
+                new_mask = None
+                mask_unchanged = True
                 if mode == "auto" and self.diffs_array is not None:
                     new_mask, _ = analyzer._analyze_pause_mask(
                         seg["start"], seg["end"], self.diffs_array, still_frames, motion_thresh
                     )
+                    old_mask = seg.get("local_del_mask")
+                    mask_unchanged = old_mask is not None and np.array_equal(old_mask, new_mask)
+                if old_mode == mode and old_src == "user_click" and mask_unchanged:
+                    return False
+                self._push_undo_snapshot()
+                if new_mask is not None:
                     seg["local_del_mask"] = new_mask
                 seg["mode"] = mode
                 seg["edit_source"] = "user_click"

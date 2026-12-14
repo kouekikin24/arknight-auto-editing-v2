@@ -248,15 +248,50 @@ def main(video=None, battle_scope_path=None):
     return main_qt(video=video, battle_scope_path=battle_scope_path)
 
 
-if __name__ == "__main__":
-    # Windows 下 PyInstaller 冻结入口保留 freeze_support，防止子进程递归启动
-    multiprocessing.freeze_support()
+def _parse_cli_args(argv=None):
+    """解析命令行参数；支持直接拖放视频到 EXE，并在无控制台冻结包下安全上报参数错误。"""
     import argparse
-    parser = argparse.ArgumentParser(description="明日方舟剪辑工具")
+
+    class _SafeArgumentParser(argparse.ArgumentParser):
+        def _print_message(self, message, file=None):
+            if not message:
+                return
+            if file is None:
+                file = sys.stderr
+            if file is None:
+                _report_startup_error(message)
+                return
+            super()._print_message(message, file)
+
+        def error(self, message):
+            msg = f"{self.format_usage()}{self.prog}: error: {message}\n"
+            if sys.stderr is None:
+                _report_startup_error(msg)
+                self.exit(2)
+            super().error(message)
+
+    parser = _SafeArgumentParser(description="明日方舟剪辑工具")
     parser.add_argument('--check', action='store_true', help='运行无界面自检')
     parser.add_argument('--video', help='打开原录像（自检时分析此录像）')
     parser.add_argument('--battle-scope', metavar='JSON', help='仅在与原片绑定的正常战斗区间启用双按钮')
-    args = parser.parse_args()
+    parser.add_argument('files', nargs='*', help='直接拖放到程序上的视频路径')
+    args = parser.parse_args(argv)
+    if args.video:
+        args.video = _normalize_path_input(args.video)
+    elif args.files:
+        norm_files = [_normalize_path_input(p) for p in args.files]
+        norm_files = [p for p in norm_files if p]
+        picked = _pick_dropped_video(norm_files)
+        args.video = picked if picked is not None else (norm_files[0] if norm_files else None)
+    if args.battle_scope:
+        args.battle_scope = _normalize_path_input(args.battle_scope)
+    return parser, args
+
+
+if __name__ == "__main__":
+    # Windows 下 PyInstaller 冻结入口保留 freeze_support，防止子进程递归启动
+    multiprocessing.freeze_support()
+    parser, args = _parse_cli_args()
     if args.check:
         if args.battle_scope and not args.video:
             parser.error('--check 使用 --battle-scope 时也需要 --video')

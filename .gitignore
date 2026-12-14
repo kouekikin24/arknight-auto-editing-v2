@@ -8,12 +8,18 @@ dist
 ArknightsAutoEditor_v1.0.zip
 ArknightsAutoEditor.spec
 
-# 本地运行时依赖（静态 ffmpeg 不入库）
+# 本地运行时依赖（84MB 静态 ffmpeg，不入库）
 ffmpeg.exe
 ffprobe.exe
 
 # 自检产物（main.py --check 生成）
 check-report.txt
 
-# 本地便携配置目录
+# 门禁账本/运行产物
+.cache/
+
+# 本地配置目录（app_core 默认优先落在程序目录下的 config/）
 config/
+
+# Codex 本地配置
+.codex/

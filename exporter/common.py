@@ -44,6 +44,54 @@ class ExportCancelled(Exception):
     """用户取消导出。"""
 
 
+class SourceCorruptError(RuntimeError):
+    """源视频已损坏或被截断，禁止静默回退并立即中止导出。"""
+
+
+class ProbeUnavailableError(RuntimeError):
+    """工具未启动或未在时限内完成，不能据此判定媒体损坏。"""
+
+
+def _video_input_args(path: str) -> list[str]:
+    # MP4 系列从容器头取得轨道信息。仅处理视频时避免预解码未选中的音轨。
+    # TS 等依赖流探测的格式仍沿用默认行为，选中的轨道始终严格解码。
+    return ['-nofind_stream_info'] if os.path.splitext(path)[1].lower() in ('.mp4', '.mov', '.m4v') else []
+
+
+_SOURCE_TRUNCATION_MARKERS = (
+    "file ended prematurely",
+    "unexpected eof",
+    "premature end",
+    "truncating packet",
+    "partial file",
+    "corrupt input packet",
+    "packet corrupt",
+    "ebml header parsing failed",
+    "moov atom not found",
+)
+
+_SOURCE_CORRUPT_MARKERS = _SOURCE_TRUNCATION_MARKERS + (
+    "invalid data found when processing input",
+    "invalid nal unit size",
+)
+
+
+def _is_source_corrupt_error_text(text: str | None, *, truncation_only: bool = False) -> bool:
+    """判定 FFmpeg/ffprobe 报错文本是否指向源媒体截断或容器损坏。"""
+    if not text:
+        return False
+    low = str(text).lower()
+    markers = _SOURCE_TRUNCATION_MARKERS if truncation_only else _SOURCE_CORRUPT_MARKERS
+    return any(marker in low for marker in markers)
+
+
+def _no_bframes_args(enc: str | None) -> list[str]:
+    """返回禁用 B 帧参数（h264_amf 需额外显式传 -max_b_frames 0，防止 stderr 告警阻断精确导出）。"""
+    if (enc or "").strip().lower() == "h264_amf":
+        return ["-bf:v", "0", "-max_b_frames", "0"]
+    return ["-bf:v", "0"]
+
+
 def _check_export_cancelled(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise ExportCancelled('已取消导出')

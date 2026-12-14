@@ -53,6 +53,7 @@ import ui_commands
 from qt_ui.theme import (
     _parse_css_color,
     current_palette,
+    make_selectable,
     qt_key_event_token,
     qt_mods_prefix,
     qt_mouse_button_token,
@@ -702,3 +703,59 @@ class _RightAlignedComboBox(QComboBox):
                 gx = max(avail.left(), min(gx, max(avail.left(), avail.right() - pw + 1)))
                 gy = max(avail.top(), min(gy, max(avail.top(), avail.bottom() - popup.height() + 1)))
             popup.move(gx, gy)
+
+
+class _ElidedLabel(QLabel):
+    """单行可划选自动省略标签（不折行不撑宽卡片，原生 QLabel 渲染与划选复制）。"""
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideMiddle,
+    ) -> None:
+        super().__init__("", parent)
+        self._elide_mode = elide_mode
+        self._full_text = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        make_selectable(self)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setText(text)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = str(text or "")
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        avail = self.contentsRect().width()
+        if avail > 0:
+            shown = self.fontMetrics().elidedText(self._full_text, self._elide_mode, avail)
+        else:
+            shown = self._full_text
+        if super().text() != shown:
+            super().setText(shown)
+
+    def _single_line_height(self) -> int:
+        m = self.contentsMargins()
+        return max(1, self.fontMetrics().height() + m.top() + m.bottom())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self._single_line_height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self._single_line_height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange, QEvent.Type.ContentsRectChange):
+            self._update_elided()

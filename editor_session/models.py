@@ -47,9 +47,12 @@ class SessionCallbacks:
     on_io_output: Callable[[], None] | None = None
     on_video_loaded: Callable[[dict[str, Any]], None] | None = None
     on_thumbnails_updated: Callable[[int, Any], None] | None = None
+    on_waveform_updated: Callable[[Any], None] | None = None
     on_pts_index_ready: Callable[[PreviewPtsIndex | None], None] | None = None
     on_bitrate_probed: Callable[[float | None], None] | None = None
     on_play_state: Callable[[bool], None] | None = None
+    on_audio_info: Callable[[bool | None], None] | None = None
+    on_audio_auto_muted: Callable[[bool], None] | None = None
     on_frame: Callable[[int, np.ndarray], None] | None = None
     on_preview_error: Callable[[str], None] | None = None
     on_cursor_changed: Callable[[int], None] | None = None

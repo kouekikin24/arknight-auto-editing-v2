@@ -17,9 +17,11 @@ import cv2
 import numpy as np
 
 import app_core
-from media_utils import sanitize_cv_fps, sanitize_cv_total_frames
-from source_guard import protect_source
+from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X
+from media_utils import protected_video_read, sanitize_cv_fps, sanitize_cv_total_frames, video_start_offset_sec
+from source_guard import SourceGuardError, protect_source
 
+from .audio import AudioProbeInfo, PreviewAudioController
 from .common import (
     CMD_PLAY,
     CMD_QUIT,
@@ -33,11 +35,15 @@ from .common import (
     _PREFETCH_IDLE,
     _PREFETCH_READY,
     _PREFETCH_WORKING,
+    _align_speedup_pos,
+    _first_skip_in_span,
     _jump_pause_merged,
     _merge_skip_segs,
+    _normal_pts_frame_dur,
     _resize_to_rgb,
     _resolve_hook,
     _speed_step,
+    _speed_step_with_end,
     video_file_key,
 )
 from .prefetch import _PrefetchTask, _PrefetchWorker, _VideoIOQuit
@@ -77,6 +83,12 @@ class VideoIOThread(threading.Thread):
         enable_pts_index: bool = True,
         on_pts_ready_cb=None,
         known_total: int | None = None,
+        enable_audio: bool = False,
+        audio_enabled: bool = True,
+        audio_volume: int = 80,
+        audio_probe_info: AudioProbeInfo | None = None,
+        on_audio_info_cb=None,
+        on_audio_auto_muted_cb=None,
     ):
         super().__init__(daemon=True)
         self.path    = path
@@ -90,6 +102,7 @@ class VideoIOThread(threading.Thread):
 
         source_key = _resolve_hook("video_file_key", video_file_key, _ORIG_VIDEO_FILE_KEY, "video_io.common")(path) if enable_pts_index else None
         self.pts_source_key = source_key
+        self.source_changed_during_open = False
         self._cap_released = False
         pinned = False
         with contextlib.ExitStack() as opening:
@@ -113,6 +126,7 @@ class VideoIOThread(threading.Thread):
                     else raw_total
                 )
                 if source_key is not None and _resolve_hook("video_file_key", video_file_key, _ORIG_VIDEO_FILE_KEY, "video_io.common")(path) != source_key:
+                    self.source_changed_during_open = True
                     self.pts_source_key = None
                     enable_pts_index = False
                     self._enable_prefetch = False
@@ -163,6 +177,10 @@ class VideoIOThread(threading.Thread):
         self._playing     = False
         self._play_params: dict = {}
         self._pending_reanchor = False
+        self._next_deadline: float | None = None
+        self._last_pts_ref: PreviewPtsIndex | None = None
+        self._last_sync_mode: tuple | None = None
+        self._ema_decode_s: float = 0.0
 
         self._prefetched_frames: deque = deque()
         self._merged_skip_src = None
@@ -187,9 +205,225 @@ class VideoIOThread(threading.Thread):
         self._standby_armed = False
         self._prefetch_shutdown_done = False
 
+        self._on_audio_info_cb = on_audio_info_cb
+        self._on_audio_auto_muted_cb = on_audio_auto_muted_cb
+        self._audio_auto_muted: bool = False
+        self._audio_needs_reanchor: bool = False
+        self._cold_reanchor_streak: int = 0
+        self._cold_reanchor_cooldown_until: float = 0.0
+        self._audio_shutdown_done: bool = False
+        self._audio: PreviewAudioController | None = (
+            PreviewAudioController(
+                self.path,
+                ffmpeg_path=self._ffmpeg_path,
+                enabled=audio_enabled,
+                volume=audio_volume,
+                initial_probe_info=audio_probe_info,
+                probe_for_video=True,
+                source_key=self.pts_source_key,
+            )
+            if (enable_audio and self.opened)
+            else None
+        )
+
     def start(self) -> None:
         super().start()
         self._maybe_start_pts_indexer()
+        if self._audio is not None and (self._enable_pts_index or self._audio.probe_info is not None):
+            self._audio.start_probe_async(self._emit_audio_info)
+
+    def wait_audio_probe(self, cancel: threading.Event, *, retry_failed: bool = False) -> AudioProbeInfo | None:
+        audio = self._audio
+        if audio is None or self._audio_shutdown_done:
+            return None
+        if retry_failed:
+            audio.start_probe_async(self._emit_audio_info, retry_failed=True)
+        return audio.wait_for_probe(cancel)
+
+    def wait_preview_index(self, cancel: threading.Event) -> None:
+        """仅供波形后台任务等候已在运行的索引，不发起新探测。"""
+        worker = self._pts_thread
+        while worker is not None and worker.is_alive() and not cancel.is_set():
+            if self._pts_cancel.is_set() or self.pts_disabled or self.pts_index is not None:
+                break
+            worker.join(0.05)
+
+    def _emit_audio_info(self, info: AudioProbeInfo) -> None:
+        cb = getattr(self, "_on_audio_info_cb", None)
+        if callable(cb):
+            with contextlib.suppress(RuntimeError, TypeError, ValueError, AttributeError):
+                cb(info.has_audio if info.ffmpeg_bin or info.has_audio else None)
+
+    def _notify_audio_auto_muted(self, auto_muted: bool) -> None:
+        val = bool(auto_muted)
+        if val == getattr(self, "_audio_auto_muted", False):
+            return
+        self._audio_auto_muted = val
+        cb = getattr(self, "_on_audio_auto_muted_cb", None)
+        if callable(cb):
+            with contextlib.suppress(RuntimeError, TypeError, ValueError, AttributeError):
+                cb(val)
+
+    def _video_start_rel_sec(self) -> float | None:
+        return video_start_offset_sec(getattr(self, "_audio", None))
+
+    def _validated_fps(self) -> float:
+        fps_val = float(self._safe_fps)
+        return fps_val if (isfinite(fps_val) and fps_val > 0.0) else 30.0
+
+    def _frame_media_sec(self, frame_idx: int) -> float:
+        audio = getattr(self, "_audio", None)
+        start_off = audio.start_time_sec if audio is not None else 0.0
+        if self._source_timeline is not None:
+            pts = self._source_timeline.pts
+            if pts:
+                idx = max(0, min(int(frame_idx), len(pts) - 1))
+                return max(0.0, float(pts[idx]) * float(self._source_timeline.time_base) - start_off)
+        v0_rel = self._video_start_rel_sec()
+        pts_idx = self.pts_index
+        if pts_idx is not None and getattr(pts_idx, "calibrated", False) and pts_idx.pts:
+            pts = pts_idx.pts
+            tb_s = float(pts_idx.time_base_ms) / 1000.0
+            if isfinite(tb_s) and tb_s > 0.0:
+                idx = max(0, min(int(frame_idx), len(pts) - 1))
+                if v0_rel is not None:
+                    return max(0.0, v0_rel + float(pts[idx] - pts[0]) * tb_s)
+                return max(0.0, float(pts[idx]) * tb_s)
+        base_sec = float(max(0, int(frame_idx))) / self._validated_fps()
+        return max(0.0, (v0_rel + base_sec) if v0_rel is not None else base_sec)
+
+    def _frame_idx_for_media_sec(self, media_sec: float) -> int:
+        if self.total <= 1:
+            return 0
+        target_s = max(0.0, float(media_sec))
+        audio = getattr(self, "_audio", None)
+        start_off = audio.start_time_sec if audio is not None else 0.0
+        if self._source_timeline is not None:
+            pts = self._source_timeline.pts
+            tb = float(self._source_timeline.time_base)
+            if pts and isfinite(tb) and tb > 0.0:
+                idx = bisect_left(pts, (target_s + start_off) / tb)
+                return max(0, min(idx, self.total - 1))
+        v0_rel = self._video_start_rel_sec()
+        pts_idx = self.pts_index
+        if pts_idx is not None and getattr(pts_idx, "calibrated", False) and pts_idx.pts:
+            pts = pts_idx.pts
+            tb_s = float(pts_idx.time_base_ms) / 1000.0
+            if isfinite(tb_s) and tb_s > 0.0:
+                if v0_rel is not None:
+                    raw_target = float(pts[0]) + (target_s - v0_rel) / tb_s
+                else:
+                    raw_target = target_s / tb_s
+                idx = bisect_left(pts, raw_target)
+                return max(0, min(idx, self.total - 1))
+        eff_s = (target_s - v0_rel) if v0_rel is not None else target_s
+        idx = int(max(0.0, eff_s) * self._validated_fps())
+        return max(0, min(idx, self.total - 1))
+
+    def _next_sync_barrier_frame(self, cur: int, pp: dict, skip_trim: bool) -> int:
+        limit = max(cur, self.total - 1)
+        if skip_trim and self._merged_skip_starts:
+            idx = bisect_left(self._merged_skip_starts, cur)
+            if idx < len(self._merged_skip_starts):
+                next_skip = int(self._merged_skip_starts[idx])
+                limit = min(limit, max(cur, next_skip - 1))
+        speed_segs = pp.get("speed_segs") or ()
+        speedup_1x = bool(pp.get("speedup_1x", False))
+        speedup_02 = bool(pp.get("speedup_02", False))
+        factor_02 = int(pp.get("speedup_02_factor", 10))
+        if speed_segs and (speedup_1x or (speedup_02 and factor_02 > 1)):
+            for s, e, ft in speed_segs:
+                if e < cur:
+                    continue
+                if (ft == FRAME_TYPE_1X and speedup_1x) or (
+                    ft == FRAME_TYPE_0_2X and speedup_02 and factor_02 > 1
+                ):
+                    if s <= cur:
+                        return cur
+                    limit = min(limit, max(cur, int(s) - 1))
+        return limit
+
+    def _catch_up_to_audio(
+        self,
+        aclk: float,
+        frame_dur: float,
+        pp: dict,
+        skip_trim: bool,
+    ) -> bool:
+        if self._cur >= self.total - 1:
+            return False
+        cur_sec = self._frame_media_sec(self._cur)
+        lead_s = min(max(0.0, float(getattr(self, "_ema_decode_s", 0.0))), frame_dur * 1.25)
+        pred_aclk = aclk + lead_s
+        lag_s = pred_aclk - cur_sec
+        drop_thresh = max(0.025, frame_dur * 1.5)
+        if lag_s <= drop_thresh:
+            return False
+        raw_target = self._frame_idx_for_media_sec(pred_aclk)
+        if raw_target > self._cur and self._frame_media_sec(raw_target) - pred_aclk > frame_dur * 0.5:
+            target = raw_target - 1
+        else:
+            target = raw_target
+        if target <= self._cur:
+            return False
+        barrier = self._next_sync_barrier_frame(self._cur, pp, skip_trim)
+        target = min(target, barrier)
+        if target <= self._cur:
+            return False
+        gap = target - self._cur
+        grab_cap = max(1, min(12, self._grab_seek_threshold - 1))
+        allow_seek = (
+            lag_s > 1.0
+            and target < barrier
+            and self._source_timeline is None
+            and gap > self._grab_seek_threshold
+        )
+        if not allow_seek and gap > grab_cap:
+            target = self._cur + grab_cap
+        if self._source_timeline is None and self._prefetched_frames:
+            while self._prefetched_frames and self._prefetched_frames[0][0] < target:
+                self._prefetched_frames.popleft()
+            if self._prefetched_frames and self._prefetched_frames[0][0] == target:
+                self._cur = target
+                return True
+        self._grab_n(target - self._cur)
+        return True
+
+    def _stop_audio(self, *, release_device: bool = False) -> None:
+        self._audio_needs_reanchor = False
+        self._notify_audio_auto_muted(False)
+        audio = getattr(self, "_audio", None)
+        if audio is not None:
+            audio.stop(release_device=release_device)
+
+    def _shutdown_audio(self) -> None:
+        if getattr(self, "_audio_shutdown_done", False):
+            return
+        self._audio_shutdown_done = True
+        self._notify_audio_auto_muted(False)
+        audio = getattr(self, "_audio", None)
+        if audio is not None:
+            audio.shutdown()
+
+    def set_audio_volume(self, volume: int) -> None:
+        audio = getattr(self, "_audio", None)
+        if audio is not None:
+            audio.set_volume(volume)
+
+    def set_audio_muted(self, muted: bool) -> None:
+        audio = getattr(self, "_audio", None)
+        if audio is not None:
+            audio.set_muted(muted)
+
+    @property
+    def audio_has_track(self) -> bool | None:
+        audio = getattr(self, "_audio", None)
+        return audio.has_audio if audio is not None else None
+
+    @property
+    def audio_probe_info(self) -> AudioProbeInfo | None:
+        audio = getattr(self, "_audio", None)
+        return audio.probe_info if audio is not None else None
 
     @property
     def pts_index(self) -> PreviewPtsIndex | None:
@@ -308,27 +542,26 @@ class VideoIOThread(threading.Thread):
         def _set_proc(proc):
             self._pts_proc = proc
 
-        # A readable source without a stable file ID gets a fresh index for this IO only.
-        # A detected replacement during open or construction must never publish its index.
-        build_key = _resolve_hook("video_file_key", video_file_key, _ORIG_VIDEO_FILE_KEY, "video_io.common")(self.path)
-        if (not self._enable_pts_index
-                or (self.pts_source_key is None and self._preview_source is None)
-                or (self.pts_source_key is not None and build_key != self.pts_source_key)):
+        if not self._enable_pts_index or (self.pts_source_key is None and self._preview_source is None):
             with self._pts_lock:
                 self._pts_disabled = True
             return
-        idx = _resolve_hook("_build_preview_pts_index", _build_preview_pts_index, _ORIG_BUILD_PREVIEW_PTS_INDEX, "video_io.pts_index")(
-            self.path,
-            self.total,
-            ffmpeg_path=self._ffmpeg_path,
-            cancel_event=self._pts_cancel,
-            proc_lock=self._pts_proc_lock,
-            on_proc=_set_proc,
-        )
+        build = _resolve_hook("_build_preview_pts_index", _build_preview_pts_index,
+                              _ORIG_BUILD_PREVIEW_PTS_INDEX, "video_io.pts_index")
+        try:
+            with protected_video_read(self.path, self.pts_source_key) as source:
+                idx = build(source, self.total, ffmpeg_path=self._ffmpeg_path,
+                            cancel_event=self._pts_cancel, proc_lock=self._pts_proc_lock, on_proc=_set_proc)
+        except SourceGuardError as exc:
+            app_core.warn(str(exc), "video_io")
+            self._disable_pts_index()
+            return
         if self._pts_cancel.is_set():
             return
-        if idx is not None and _resolve_hook("video_file_key", video_file_key, _ORIG_VIDEO_FILE_KEY, "video_io.common")(self.path) != build_key:
-            idx = None
+        if self.pts_source_key is not None and video_file_key(self.path) != self.pts_source_key:
+            # 零初始帧数时可能没有任何底轨消费者，仍须通知会话丢弃旧源。
+            self._disable_pts_index()
+            return
         published: PreviewPtsIndex | None = None
         with self._pts_lock:
             if idx is None:
@@ -914,7 +1147,7 @@ class VideoIOThread(threading.Thread):
                 speed_segs=tuple(pp.get("speed_segs", ())),
                 speedup_1x=bool(pp.get("speedup_1x", False)),
                 speedup_02=bool(pp.get("speedup_02", False)),
-                speedup_02_factor=int(pp.get("speedup_02_factor", 2)),
+                speedup_02_factor=int(pp.get("speedup_02_factor", 10)),
                 preview_step=step_i,
                 total=int(self.total),
                 grab_seek_threshold=int(self._grab_seek_threshold),
@@ -977,7 +1210,6 @@ class VideoIOThread(threading.Thread):
                 if self._source_timeline is not None and (self._prefetched_frames or self._standby_armed):
                     self._invalidate_prefetch_epoch(release_standby=True)
 
-                t0 = time.perf_counter()
                 pp           = self._play_params
                 pause_segs   = pp['pause_segs']
                 if pause_segs is not self._merged_skip_src:
@@ -1002,7 +1234,13 @@ class VideoIOThread(threading.Thread):
                     jumped = _jump_pause_merged(self._cur, self._merged_skip_segs, self._merged_skip_starts)
                     if jumped != self._cur:
                         jumped_pause = True
+                        self._audio_needs_reanchor = True
+                        self._next_deadline = None
                         if not (self._source_timeline is None and self._jump_via_prefetch(jumped, canvas_wh)):
+                            audio = getattr(self, "_audio", None)
+                            stop_keep = getattr(audio, "stop_active_keep_prewarm", None)
+                            if callable(stop_keep):
+                                stop_keep()
                             self._grab_n(jumped - self._cur)
                             if self._source_timeline is None:
                                 self._flush_frame_q()
@@ -1015,18 +1253,128 @@ class VideoIOThread(threading.Thread):
 
                 if self._cur >= self.total:
                     self._pending_reanchor = False
+                    self._next_deadline = None
                     self._playing = False
+                    self._stop_audio(release_device=False)
                     self._invalidate_prefetch_epoch(release_standby=True)
                     self._push_output(None, None)
                     continue
 
-                # 2. 步幅
-                s_step     = self.speed_step(self._cur, pp['speed_segs'],
-                                             pp['speedup_1x'], pp['speedup_02'],
-                                             pp['speedup_02_factor'])
+                # 2. 步幅与倍速导出掩码对齐
+                aligned_pos, s_step, speed_seg_end = _align_speedup_pos(
+                    self._cur,
+                    pp['speed_segs'],
+                    self._merged_skip_segs,
+                    self._merged_skip_starts,
+                    pp['speedup_1x'],
+                    pp['speedup_02'],
+                    pp['speedup_02_factor'],
+                    skip_trim=skip_trim,
+                )
+                if aligned_pos > self._cur:
+                    if aligned_pos >= self.total:
+                        self._pending_reanchor = False
+                        self._next_deadline = None
+                        self._playing = False
+                        self._stop_audio(release_device=False)
+                        self._invalidate_prefetch_epoch(release_standby=True)
+                        self._push_output(None, None)
+                        continue
+                    self._audio_needs_reanchor = True
+                    self._next_deadline = None
+                    used_pf = self._source_timeline is None and self._jump_via_prefetch(aligned_pos, canvas_wh)
+                    if not used_pf:
+                        audio = getattr(self, "_audio", None)
+                        stop_keep = getattr(audio, "stop_active_keep_prewarm", None)
+                        if callable(stop_keep):
+                            stop_keep()
+                        self._grab_n(aligned_pos - self._cur)
+                        if self._cur < aligned_pos:
+                            try:
+                                cmd = self.cmd_q.get_nowait()
+                            except Empty:
+                                cmd = None
+                            if cmd is not None:
+                                self._handle_cmd(cmd)
+                                continue
+                            self._pending_reanchor = False
+                            self._next_deadline = None
+                            self._playing = False
+                            self._stop_audio(release_device=False)
+                            self._invalidate_prefetch_epoch(release_standby=True)
+                            if (
+                                self._source_timeline is None
+                                and not getattr(self, "_seek_failed", False)
+                                and self.total > 0
+                                and 0 < self._cur >= self.total - 5
+                            ):
+                                self.total = self._cur
+                                self._push_output(None, None)
+                            else:
+                                self._preview_read_failed(self._cur)
+                            continue
+                    self._pending_reanchor = True
+                    continue
                 total_step = preview_step * s_step
+                effective_1x = (preview_step == 1 and speed_mult == 1.0 and s_step == 1)
+                audio = getattr(self, "_audio", None)
+
+                # 2.5 播中 PTS 索引就绪阶跃重锚 + Audio-Master 落后丢帧追赶
+                cur_pts_idx = self.pts_index
+                if (
+                    self._source_timeline is None
+                    and cur_pts_idx is not self._last_pts_ref
+                    and cur_pts_idx is not None
+                    and getattr(cur_pts_idx, "calibrated", False)
+                ):
+                    if audio is not None and effective_1x:
+                        aclk_chk = audio.audio_clock_sec()
+                        if aclk_chk is not None and isfinite(aclk_chk):
+                            self._last_pts_ref = cur_pts_idx
+                            if abs(self._frame_media_sec(self._cur) - aclk_chk) > 0.04:
+                                self._audio_needs_reanchor = True
+                        elif not getattr(audio, "has_active_stream", False):
+                            self._last_pts_ref = cur_pts_idx
+                    else:
+                        self._last_pts_ref = cur_pts_idx
+                elif cur_pts_idx is None:
+                    self._last_pts_ref = None
+
+                if (
+                    effective_1x
+                    and audio is not None
+                    and not jumped_pause
+                    and not self._pending_reanchor
+                    and not getattr(self, "_audio_needs_reanchor", False)
+                    and self.cmd_q.empty()
+                ):
+                    aclk_pre = audio.audio_clock_sec()
+                    if aclk_pre is not None and isfinite(aclk_pre):
+                        if self._catch_up_to_audio(aclk_pre, frame_dur, pp, skip_trim):
+                            if not self.cmd_q.empty():
+                                continue
+                            if getattr(self, "_seek_cancelled", False):
+                                self._seek_cancelled = False
+                                continue
+                            if getattr(self, "_seek_failed", False):
+                                self._pending_reanchor = False
+                                self._next_deadline = None
+                                self._playing = False
+                                self._stop_audio(release_device=False)
+                                self._invalidate_prefetch_epoch(release_standby=True)
+                                self._preview_read_failed(self._cur)
+                                continue
+                            if self._cur >= self.total:
+                                self._pending_reanchor = False
+                                self._next_deadline = None
+                                self._playing = False
+                                self._stop_audio(release_device=False)
+                                self._invalidate_prefetch_epoch(release_standby=True)
+                                self._push_output(None, None)
+                                continue
 
                 # 3. 读帧
+                read_dt = 0.0
                 prefetched_rgb = None
                 if (
                     self._source_timeline is None
@@ -1038,13 +1386,17 @@ class VideoIOThread(threading.Thread):
                     self._cur += 1
                     frame = None
                 else:
+                    t_read0 = time.perf_counter()
                     ret, frame = self._read_one()
+                    read_dt = max(0.0, time.perf_counter() - t_read0)
                     if not ret:
                         if getattr(self, "_seek_cancelled", False):
                             self._seek_cancelled = False
                             continue
                         self._pending_reanchor = False
+                        self._next_deadline = None
                         self._playing = False
+                        self._stop_audio(release_device=False)
                         self._invalidate_prefetch_epoch(release_standby=True)
                         if (
                             self._source_timeline is None
@@ -1058,9 +1410,45 @@ class VideoIOThread(threading.Thread):
                             self._preview_read_failed(self._cur)
                         continue
                     read_pos = self._cur - 1
-                if jumped_pause or self._pending_reanchor:
-                    t0 = time.perf_counter()
+                was_reanchor = bool(jumped_pause or self._pending_reanchor)
                 self._pending_reanchor = False
+
+                self._notify_audio_auto_muted(not effective_1x)
+                frame_media_sec = None
+                started_new_stream = False
+                if audio is not None and self.cmd_q.empty():
+                    audio_jumped = bool(jumped_pause or getattr(self, "_audio_needs_reanchor", False))
+                    self._audio_needs_reanchor = False
+                    frame_media_sec = self._frame_media_sec(read_pos)
+                    started_new_stream = bool(
+                        audio.sync_playback(
+                            effective_1x,
+                            frame_media_sec,
+                            jumped=audio_jumped,
+                            target_frame_idx=read_pos,
+                        )
+                    )
+                    prewarm_dispatched = False
+                    if effective_1x and skip_trim and self._merged_skip_segs:
+                        nxt_i = bisect_right(self._merged_skip_starts, read_pos)
+                        if nxt_i < len(self._merged_skip_segs):
+                            nxt_ti, nxt_to = self._merged_skip_segs[nxt_i]
+                            if (
+                                nxt_to < self.total
+                                and 0 <= (nxt_ti - read_pos) <= max(12, int(round(self._safe_fps * 2.0)))
+                            ):
+                                nxt_s_step, _ = _speed_step_with_end(
+                                    nxt_to,
+                                    pp['speed_segs'],
+                                    pp['speedup_1x'],
+                                    pp['speedup_02'],
+                                    pp['speedup_02_factor'],
+                                )
+                                if nxt_s_step == 1:
+                                    audio.prewarm_for(nxt_to, self._frame_media_sec(nxt_to))
+                                    prewarm_dispatched = True
+                    if not prewarm_dispatched and hasattr(audio, "clear_prewarm"):
+                        audio.clear_prewarm()
 
                 if self._source_timeline is not None:
                     pts = self._source_timeline.pts
@@ -1068,16 +1456,23 @@ class VideoIOThread(threading.Thread):
                                 if read_pos + 1 < self.total else self._source_timeline.last_duration)
                     frame_dur = duration * self._scope_tick_ms / 1000 * speed_mult
 
-                # 4. 变速 / 预览跳帧
-                skip = total_step - 1
+                # 4. 变速 / 预览跳帧（加速段跨步遵守段尾保留边界，且不越过段内暂停）
+                if s_step > 1 and speed_seg_end is not None:
+                    skip = max(0, min(read_pos + total_step, speed_seg_end + 1) - self._cur)
+                else:
+                    skip = max(0, total_step - 1)
+                pts_end_pos = self._cur + skip
                 if skip > 0:
                     step4_jumped = False
+                    target_pos = self._cur + skip
                     if skip_trim:
-                        landed = _jump_pause_merged(
-                            self._cur + skip, self._merged_skip_segs, self._merged_skip_starts
+                        landed, hit_pause_start = _first_skip_in_span(
+                            self._cur, target_pos, self._merged_skip_segs, self._merged_skip_starts
                         )
-                        if landed != self._cur + skip:
+                        if hit_pause_start is not None:
                             step4_jumped = True
+                            pts_end_pos = max(read_pos + 1, hit_pause_start)
+                        if step4_jumped:
                             if not (self._source_timeline is None and self._jump_via_prefetch(landed, canvas_wh)):
                                 self._grab_n(landed - self._cur)
                                 if self._source_timeline is None:
@@ -1087,26 +1482,145 @@ class VideoIOThread(threading.Thread):
                     else:
                         self._grab_n(skip)
                     if step4_jumped:
-                        if self._source_timeline is None:
-                            t0 = time.perf_counter()
-                        else:
+                        self._next_deadline = None
+                        if self._source_timeline is not None:
                             self._pending_reanchor = True
                     if not self.cmd_q.empty():
                         continue
+
+                if self._source_timeline is None:
+                    kept_positions = None
+                    if (s_step == 1 and preview_step > 1 and self.pts_index is not None
+                            and any(read_pos < s < pts_end_pos for s, _, _ in pp['speed_segs'])):
+                        # 跨入自动倍速段时，只累计保留帧的时长，手动倍率仍按用户设置计算。
+                        kept_positions = [pos for pos in range(read_pos, min(pts_end_pos, self.total))
+                                          if _align_speedup_pos(
+                                              pos, pp['speed_segs'], self._merged_skip_segs,
+                                              self._merged_skip_starts, pp['speedup_1x'],
+                                              pp['speedup_02'], pp['speedup_02_factor'],
+                                              skip_trim=skip_trim,
+                                          )[0] == pos]
+                    frame_dur = _normal_pts_frame_dur(
+                        self.pts_index,
+                        read_pos,
+                        pts_end_pos,
+                        self.total,
+                        base_frame_dur,
+                        speed_mult,
+                        auto_step=s_step,
+                        preview_step=preview_step,
+                        kept_positions=kept_positions,
+                    )
 
                 # 5. 推帧
                 if prefetched_rgb is not None:
                     self._push_output(read_pos, prefetched_rgb)
                 else:
+                    t_push0 = time.perf_counter()
                     self._push_frame(read_pos, frame, canvas_wh)
+                    if effective_1x:
+                        dec_dt = max(0.0, min(0.05, read_dt + max(0.0, time.perf_counter() - t_push0)))
+                        prev_ema = float(getattr(self, "_ema_decode_s", 0.0))
+                        self._ema_decode_s = dec_dt if prev_ema <= 0.0 else (prev_ema * 0.75 + dec_dt * 0.25)
                 if self.cmd_q.empty():
                     self._maybe_dispatch_prefetch(pp, canvas_wh, preview_step, speed_mult)
 
-                # 6. 高分辨率分片帧率控制
-                self._wait_frame_interval(t0 + frame_dur)
+                # 5.5 新音频流冷启动首块 PCM 就绪屏障（已先推首帧，防起播画面抢跑）
+                if started_new_stream and effective_1x and audio is not None and self.cmd_q.empty():
+                    wait_ready = getattr(audio, "wait_stream_ready", None)
+                    if callable(wait_ready):
+                        barrier_s = 0.80 if int(getattr(self, "_cold_reanchor_streak", 0)) == 1 else 0.35
+                        wait_ready(timeout_s=barrier_s, cancel_check=lambda: not self.cmd_q.empty())
+                    self._next_deadline = None
+                    if not self.cmd_q.empty():
+                        continue
+
+                # 6. 高分辨率分片帧率控制（1.0× 有声为 Audio-Master，静音/变速为累加截止时钟）
+                mode_key = (effective_1x, preview_step, speed_mult, s_step)
+                if was_reanchor or mode_key != self._last_sync_mode:
+                    self._next_deadline = None
+                    self._last_sync_mode = mode_key
+
+                aclk = None
+                if effective_1x and audio is not None and frame_media_sec is not None:
+                    raw_aclk = audio.audio_clock_sec()
+                    if raw_aclk is not None and isfinite(raw_aclk):
+                        aclk = raw_aclk
+
+                skip_wall_clock = False
+                if aclk is not None and self._cur < self.total:
+                    cur_ahead_s = frame_media_sec - aclk
+                    if cur_ahead_s > 0.80:
+                        now_m = time.monotonic()
+                        if now_m >= getattr(self, "_cold_reanchor_cooldown_until", 0.0):
+                            streak = int(getattr(self, "_cold_reanchor_streak", 0)) + 1
+                            self._cold_reanchor_streak = streak
+                            if streak <= 2:
+                                self._audio_needs_reanchor = True
+                                self._next_deadline = None
+                                skip_wall_clock = True
+                            else:
+                                self._cold_reanchor_cooldown_until = now_m + 5.0
+                                aclk = None
+                        else:
+                            aclk = None
+                    elif abs(cur_ahead_s) <= 0.35:
+                        self._cold_reanchor_streak = 0
+                        self._cold_reanchor_cooldown_until = 0.0
+
+                if not skip_wall_clock and aclk is not None and self._cur < self.total:
+                    next_sec = self._frame_media_sec(self._cur)
+                    self._next_deadline = None
+                    lead_s = min(max(0.0, float(getattr(self, "_ema_decode_s", 0.0))), frame_dur * 0.95)
+                    wait_s = (next_sec - aclk) - lead_s
+                    if wait_s > 0.0004:
+                        orig_wait_s = min(wait_s, max(frame_dur, 0.20) + 0.50)
+                        t_wait0 = time.perf_counter()
+                        eof_deadline = t_wait0 + orig_wait_s
+                        hard_deadline = eof_deadline + 0.25
+                        prev_aclk = aclk
+                        while wait_s > 0.0004:
+                            slice_s = min(wait_s, 0.20)
+                            t_slice0 = time.perf_counter()
+                            if self._wait_frame_interval(t_slice0 + slice_s):
+                                break
+                            if wait_s <= 0.20:
+                                break
+                            aclk2 = audio.audio_clock_sec()
+                            now2 = time.perf_counter()
+                            if aclk2 is None or not isfinite(aclk2):
+                                if eof_deadline - now2 > 0.0004:
+                                    self._wait_frame_interval(eof_deadline)
+                                break
+                            if (now2 - t_slice0) >= 0.15 and (aclk2 - prev_aclk) < 0.01:
+                                break
+                            prev_aclk = aclk2
+                            if frame_media_sec - aclk2 > 0.80:
+                                now_m2 = time.monotonic()
+                                if now_m2 >= getattr(self, "_cold_reanchor_cooldown_until", 0.0):
+                                    streak2 = int(getattr(self, "_cold_reanchor_streak", 0)) + 1
+                                    self._cold_reanchor_streak = streak2
+                                    if streak2 <= 2:
+                                        self._audio_needs_reanchor = True
+                                    else:
+                                        self._cold_reanchor_cooldown_until = now_m2 + 5.0
+                                break
+                            wait_s = (next_sec - aclk2) - lead_s
+                            if now2 >= hard_deadline:
+                                break
+                elif not skip_wall_clock:
+                    now = time.perf_counter()
+                    if self._next_deadline is None:
+                        self._next_deadline = now + frame_dur
+                    else:
+                        self._next_deadline += frame_dur
+                        if now - self._next_deadline > 0.10:
+                            self._next_deadline = now
+                    self._wait_frame_interval(self._next_deadline)
         except _VideoIOQuit:
             return
         finally:
+            self._shutdown_audio()
             self._shutdown_prefetch()
             if hasattr(self, "_shutdown_pts_indexer"):
                 self._shutdown_pts_indexer()
@@ -1132,11 +1646,16 @@ class VideoIOThread(threading.Thread):
         has_prefetch = hasattr(self, "_prefetch_lock")
         if t in (CMD_QUIT, CMD_STOP, CMD_SOURCE_TIMELINE, CMD_SEEK, CMD_SEEK_LATEST, CMD_PLAY):
             self._pending_reanchor = False
+            self._next_deadline = None
+            self._ema_decode_s = 0.0
+            self._cold_reanchor_streak = 0
+            self._cold_reanchor_cooldown_until = 0.0
             self._interrupted_seek_cmd = None
             self._seek_cancelled = False
 
         if t == CMD_QUIT:
             self._playing = False
+            self._shutdown_audio()
             if has_prefetch:
                 self._shutdown_prefetch()
             if hasattr(self, "_shutdown_pts_indexer"):
@@ -1146,12 +1665,14 @@ class VideoIOThread(threading.Thread):
 
         elif t == CMD_STOP:
             self._playing = False
+            self._stop_audio(release_device=False)
             if has_prefetch:
                 self._invalidate_prefetch_epoch(release_standby=True)
             self._flush_frame_q()
 
         elif t == CMD_SOURCE_TIMELINE:
             self._playing = False
+            self._stop_audio(release_device=False)
             if has_prefetch:
                 self._invalidate_prefetch_epoch(release_standby=True)
             if hasattr(self, "_shutdown_pts_indexer"):
@@ -1187,6 +1708,7 @@ class VideoIOThread(threading.Thread):
 
         elif t in (CMD_SEEK, CMD_SEEK_LATEST):
             self._playing = False
+            self._stop_audio(release_device=False)
             if has_prefetch:
                 self._invalidate_prefetch_epoch(release_standby=True)
             self._flush_frame_q()
@@ -1220,6 +1742,7 @@ class VideoIOThread(threading.Thread):
                 self._preview_read_failed(frame_idx)
 
         elif t == CMD_PLAY:
+            was_playing = bool(self._playing)
             self._flush_frame_q()
             self._play_params = cmd['params']
             pause_segs = self._play_params.get('pause_segs', ())
@@ -1233,6 +1756,7 @@ class VideoIOThread(threading.Thread):
                     )
                 )
             start_frame = cmd['params']['start_frame']
+            reseeked = True
             if (
                 self._source_timeline is None
                 and start_frame == self._cur
@@ -1244,7 +1768,9 @@ class VideoIOThread(threading.Thread):
                     grabbed_pos == start_frame
                     or (grabbed_pos is None and self._cap_pos == start_frame)
                 )
-                if not already_at_start:
+                if already_at_start:
+                    reseeked = False
+                else:
                     if (
                         (grabbed_pos is None or (self._cap_pos is not None and grabbed_pos < self._cap_pos))
                         and self._cap_pos is not None
@@ -1254,11 +1780,19 @@ class VideoIOThread(threading.Thread):
                         self._cur = self._cap_pos
                         self._grabbed_pos = None
                         if gap > 0:
+                            self._stop_audio(release_device=False)
                             self._grab_n(gap)
                     else:
+                        self._stop_audio(release_device=False)
                         self._seek_cap(start_frame)
             else:
+                self._stop_audio(release_device=False)
                 self._seek_cap(start_frame)
+            if not was_playing or reseeked:
+                self._audio_needs_reanchor = True
+            audio = getattr(self, "_audio", None)
+            if audio is not None and audio.probe_info is None:
+                audio.start_probe_async(self._emit_audio_info)
             self._playing = True
 
     # ------------------------------------------------------------------
@@ -1267,8 +1801,9 @@ class VideoIOThread(threading.Thread):
 
     def send(self, cmd: dict):
         """发送命令。CMD_SEEK_LATEST 会丢弃积压的旧同类命令（节流，原子执行防乱序与空窗）"""
+        ctype = cmd.get('type')
         q = self.cmd_q
-        if cmd['type'] == CMD_SEEK_LATEST:
+        if ctype == CMD_SEEK_LATEST:
             if (
                 hasattr(q, "mutex")
                 and hasattr(q, "queue")
@@ -1284,25 +1819,46 @@ class VideoIOThread(threading.Thread):
                     if hasattr(q, "unfinished_tasks"):
                         q.unfinished_tasks = max(0, q.unfinished_tasks - removed + 1)
                     q.not_empty.notify()
-                return
-            lock = getattr(self, "_cmd_lock", None)
-            with (lock if lock is not None else contextlib.nullcontext()):
-                kept = []
-                while True:
-                    try:
-                        old = q.get_nowait()
-                        if old['type'] != CMD_SEEK_LATEST:
-                            kept.append(old)
-                    except Empty:
-                        break
-                for c in kept:
-                    q.put(c)
-                q.put(cmd)
-            return
-        q.put(cmd)
+            else:
+                lock = getattr(self, "_cmd_lock", None)
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    kept = []
+                    while True:
+                        try:
+                            old = q.get_nowait()
+                            if old['type'] != CMD_SEEK_LATEST:
+                                kept.append(old)
+                        except Empty:
+                            break
+                    for c in kept:
+                        q.put(c)
+                    q.put(cmd)
+        else:
+            q.put(cmd)
+        stop_audio_now = ctype in (CMD_STOP, CMD_SEEK, CMD_SEEK_LATEST)
+        if ctype == CMD_PLAY:
+            pp = cmd.get('params')
+            if isinstance(pp, dict):
+                try:
+                    p_step = int(pp.get('preview_step', 1))
+                    s_mult = float(pp.get('speed_multiplier', 1.0))
+                except (TypeError, ValueError):
+                    p_step, s_mult = 1, 1.0
+                if p_step != 1 or abs(s_mult - 1.0) > 1e-6:
+                    stop_audio_now = True
+        if stop_audio_now:
+            audio = getattr(self, "_audio", None)
+            if audio is not None:
+                stop_fast = getattr(audio, "stop_fast", None)
+                if callable(stop_fast):
+                    stop_fast()
+                else:
+                    audio.stop(release_device=False)
 
     def stop_and_quit(self):
         """优雅退出（程序关闭时调用）"""
+        if hasattr(self, "_shutdown_audio"):
+            self._shutdown_audio()
         if hasattr(self, "_cancel_pts_indexer"):
             self._cancel_pts_indexer()
         try:

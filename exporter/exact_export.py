@@ -6,7 +6,6 @@ import concurrent.futures
 import contextlib
 import os
 import re
-import struct
 import subprocess
 import tempfile
 import threading
@@ -18,18 +17,23 @@ from media_utils import CombinedCancelEvent
 
 from .common import (
     ExportCancelled,
+    SourceCorruptError,
     _NO_WINDOW,
     _apply_cpu_threads,
     _check_export_cancelled,
     _encode_args,
     _fill_report,
+    _is_source_corrupt_error_text,
+    _no_bframes_args,
     _normalize_bitrate_mode,
     _resolve_hook,
     _resolve_target_bitrate_kbps,
     _run_ffmpeg_progress,
+    _video_input_args,
     check_source_output,
 )
 from .exact_clock import (
+    _mp4_video_ends,
     _complete_exact_clock_tail,
     _exact_source_clock,
     _read_video_clock,
@@ -48,6 +52,15 @@ def _clock_expression(variable, cases):
     left = _clock_expression(variable, cases[:middle])
     right = _clock_expression(variable, cases[middle:])
     return f'if(lt({variable},{cases[middle][0]}),{left},{right})'
+
+
+def _packet_timing(offsets, output_pts, end):
+    """按剪辑后相邻 PTS 之差写时长，避免带入已删除的间隔或重排包的时长。"""
+    offset = _clock_expression('N', offsets)
+    next_offset = _clock_expression('N+1', offsets)
+    delta = f'NEXT_PTS-PTS-({next_offset})+({offset})'
+    duration = f'if(eq(N,{len(output_pts) - 1}),{end - output_pts[-1]},{delta})'
+    return f"setts=pts='PTS-({offset})':dts='DTS-({offset})':duration='{duration}'"
 
 
 def _exact_video_filter(ranges, clock):
@@ -80,12 +93,7 @@ def _exact_video_filter(ranges, clock):
             inner = f'if(eq(N,{out_idx}),{pts_val},{inner})'
         max_out = out_head_overrides[-1][0]
         graph += f",setpts='if(gt(N,{max_out}),PTS,{inner})'"
-    last_index = len(output_pts) - 1
-    last_duration = cursor - output_pts[-1]
-    offset = _clock_expression('N', offsets)
-    setts = (f"setts=pts='PTS-({offset})':dts='DTS-({offset})':"
-             f"duration='if(eq(N,{last_index}),{last_duration},DURATION)'")
-    return graph, setts, output_pts, cursor
+    return graph, _packet_timing(offsets, output_pts, cursor), output_pts, cursor
 
 
 def _exact_pts_chunk_filter(chunk_ranges: list[tuple[int, int]], clock):
@@ -105,63 +113,7 @@ def _exact_pts_chunk_filter(chunk_ranges: list[tuple[int, int]], clock):
     last_kept_pts = clock.pts[chunk_ranges[-1][1] - 1]
     graph = f'settb=1/{clock.timescale},trim=end_pts={last_kept_pts + 1}'
     graph += f",select='gte(n,32)*({keep_expr})'"
-    last_index = len(output_pts) - 1
-    last_duration = cursor - output_pts[-1]
-    offset = _clock_expression('N', offsets)
-    setts = (f"setts=pts='PTS-({offset})':dts='DTS-({offset})':"
-             f"duration='if(eq(N,{last_index}),{last_duration},DURATION)'")
-    return graph, setts, output_pts, cursor
-
-
-def _mp4_video_ends(path):
-    """Read the video track duration from the movie and media headers."""
-    with open(path, 'rb') as stream:
-        def boxes(bounds):
-            offset, end = bounds
-            while offset + 8 <= end:
-                stream.seek(offset)
-                size, tag = struct.unpack('>I4s', stream.read(8))
-                if size == 1:
-                    size, = struct.unpack('>Q', stream.read(8))
-                elif size == 0:
-                    size = end - offset
-                if offset + size > end or offset + size < stream.tell():
-                    raise ValueError('MP4 box size')
-                yield tag, (stream.tell(), offset + size)
-                offset += size
-
-        def header(bounds):
-            start, end = bounds
-            stream.seek(start)
-            data = stream.read(min(40, end - start))
-            if data[0] not in (0, 1):
-                raise ValueError('MP4 header version')
-            return data
-
-        def times(data):
-            if data[0] == 0:
-                return struct.unpack_from('>II', data, 12)
-            return struct.unpack_from('>IQ', data, 20)
-
-        try:
-            movie = dict(boxes((0, os.fstat(stream.fileno()).st_size)))[b'moov']
-            children = list(boxes(movie))
-            movie_scale, _ = times(header(dict(children)[b'mvhd']))
-            for tag, bounds in children:
-                if tag != b'trak':
-                    continue
-                track = dict(boxes(bounds))
-                media = dict(boxes(track[b'mdia']))
-                if header(media[b'hdlr'])[8:12] != b'vide':
-                    continue
-                media_scale, media_duration = times(header(media[b'mdhd']))
-                track_header = header(track[b'tkhd'])
-                fmt, pos = ('>I', 20) if track_header[0] == 0 else ('>Q', 28)
-                track_duration, = struct.unpack_from(fmt, track_header, pos)
-                return Fraction(track_duration, movie_scale), Fraction(media_duration, media_scale)
-        except (KeyError, ValueError, IndexError, ZeroDivisionError, struct.error) as exc:
-            raise RuntimeError('无法读取成片 MP4 视频轨的结束时间') from exc
-    raise RuntimeError('成片 MP4 中没有视频轨')
+    return graph, _packet_timing(offsets, output_pts, cursor), output_pts, cursor
 
 
 def _verify_clock_pass(ffmpeg, path, timescale, expected_pts, end, cancel_event, *, decode: bool) -> None:
@@ -294,8 +246,9 @@ def _export_exact_parallel(
             if anchor_pts is not None:
                 ss_sec = max(0.0, float(Fraction(anchor_pts, clock.timescale)) - start_sec)
                 cmd += ['-ss', f'{ss_sec:.6f}']
-            cmd += ['-i', video_path, '-filter_complex_script', script, '-map', '[outv]', '-an',
-                    *chunk_encode_args, '-bf:v', '0', '-fps_mode:v', 'passthrough',
+            chunk_enc = chunk_encode_args[1] if len(chunk_encode_args) > 1 else ''
+            cmd += ['-i', video_path, '-/filter_complex', script, '-map', '[outv]', '-an',
+                    *chunk_encode_args, *_no_bframes_args(chunk_enc), '-fps_mode:v', 'passthrough',
                     '-enc_time_base:v', f'1/{scale}', '-/bsf:v', timing,
                     *mp4_args, '-progress', 'pipe:1', parts[ci]]
 
@@ -310,6 +263,9 @@ def _export_exact_parallel(
                 cmd, c_total, progress_cb=_prog, cancel_event=comb_cancel,
                 ratio_base=0.0, ratio_span=1.0, timeout=14400.0,
             )
+            if _is_source_corrupt_error_text(err):
+                abort_ev.set()
+                raise SourceCorruptError(f'源视频已损坏或被截断，已中止导出：{err[:240]}')
             if not ok or err:
                 abort_ev.set()
                 return False, (err[:240] if err else '块编码失败')
@@ -387,7 +343,7 @@ def _export_exact_parallel(
             raise RuntimeError(f'拼接后 MP4 视频轨结束时间与期望的 {expected_end}s 不符')
         _cleanup_parts()
         return True, concurrency
-    except ExportCancelled:
+    except (ExportCancelled, SourceCorruptError):
         _cleanup_parts()
         raise
     except Exception as exc:
@@ -465,11 +421,12 @@ def _export_exact_seek_single(
             )
             else []
         )
+        enc_name = encode_args[1] if len(encode_args) > 1 else ''
         cmd = [
             *base_cmd, '-err_detect', 'explode', *in_threads,
             '-ss', f'{ss_sec:.6f}', '-i', video_path,
-            '-filter_complex_script', script, '-map', '[outv]', '-an', *encode_args,
-            '-bf:v', '0', '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
+            '-/filter_complex', script, '-map', '[outv]', '-an', *encode_args,
+            *_no_bframes_args(enc_name), '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
             '-/bsf:v', timing, *mp4_args, '-progress', 'pipe:1', video_only,
         ]
         app_core.info(
@@ -482,6 +439,8 @@ def _export_exact_seek_single(
         ok, error = _resolve_hook("_run_ffmpeg_progress", _run_ffmpeg_progress, _ORIG_RUN_FFMPEG_PROGRESS, "exporter.common")(
             cmd, frame_count, progress_cb, cancel_event, ratio_span=0.9, timeout=14400.0,
         )
+        if _is_source_corrupt_error_text(error):
+            raise SourceCorruptError(f'源视频已损坏或被截断，已中止导出：{error[:240]}')
         if not ok or error:
             raise RuntimeError(error[:240] if error else '跳转编码失败')
         _resolve_hook("_verify_clock_pass", _verify_clock_pass, _ORIG_VERIFY_CLOCK_PASS)(
@@ -491,7 +450,7 @@ def _export_exact_seek_single(
         if any(actual != expected_end for actual in _resolve_hook("_mp4_video_ends", _mp4_video_ends, _ORIG_MP4_VIDEO_ENDS)(video_only)):
             raise RuntimeError(f'跳转后 MP4 视频轨结束时间与期望的 {expected_end}s 不符')
         return True
-    except ExportCancelled:
+    except (ExportCancelled, SourceCorruptError):
         if os.path.isfile(video_only):
             with contextlib.suppress(OSError):
                 os.remove(video_only)
@@ -514,7 +473,7 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
                          on_clock_ready=None,
                          export_workers: int | None = None,
                          encode_threads: int | None = None,
-                         keyframe_pts=None):
+                         keyframe_pts=None, _verified_source=None):
     if os.path.splitext(output_path)[1].casefold() != '.mp4':
         raise ValueError('精确源帧导出需要 MP4，请将输出文件扩展名设为 .mp4')
     _resolve_hook("check_source_output", check_source_output, _ORIG_CHECK_SOURCE_OUTPUT, "exporter.common")(video_path, output_path)
@@ -535,9 +494,21 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
         if export_audio and not source_clock.audio_probed:
             raise ValueError('共享视频时钟未探测音轨，无法用于含音频精确导出')
         if not is_truncated and not is_tail_completed and len(source_clock.pts) == prior_end:
-            clock = _resolve_hook("_complete_exact_clock_tail", _complete_exact_clock_tail, _ORIG_COMPLETE_EXACT_CLOCK_TAIL, "exporter.exact_clock")(
-                ffmpeg, video_path, source_clock, export_audio, cancel_event,
-            )
+            src_durs = getattr(source_clock, 'durations', ()) or ()
+            if (
+                os.path.splitext(video_path)[1].lower() == '.avi'
+                and len(src_durs) == len(source_clock.pts)
+                and src_durs[-1] <= 0
+            ):
+                # showinfo 在缺包 PTS 的 B 帧 AVI 上可能吐出 0 时长，需独立解码以获取真实末帧时长。
+                clock = _resolve_hook("_exact_source_clock", _exact_source_clock, _ORIG_EXACT_SOURCE_CLOCK, "exporter.exact_clock")(
+                    ffmpeg, video_path, ranges, export_audio, cancel_event,
+                    status_cb=status_cb, total_frames=total_frames, _verified_source=_verified_source,
+                )
+            else:
+                clock = _resolve_hook("_complete_exact_clock_tail", _complete_exact_clock_tail, _ORIG_COMPLETE_EXACT_CLOCK_TAIL, "exporter.exact_clock")(
+                    ffmpeg, video_path, source_clock, export_audio, cancel_event,
+                )
             if callable(on_clock_ready):
                 on_clock_ready(clock)
         else:
@@ -547,7 +518,7 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
             status_cb('读取原片显示时间…')
         clock = _resolve_hook("_exact_source_clock", _exact_source_clock, _ORIG_EXACT_SOURCE_CLOCK, "exporter.exact_clock")(
             ffmpeg, video_path, ranges, export_audio, cancel_event,
-            status_cb=status_cb, total_frames=total_frames,
+            status_cb=status_cb, total_frames=total_frames, _verified_source=_verified_source,
         )
         if callable(on_clock_ready):
             on_clock_ready(clock)
@@ -556,7 +527,9 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
     scale = str(clock.timescale)
     mp4_args = ['-video_track_timescale', scale, '-movie_timescale', scale,
                 '-avoid_negative_ts', 'disabled', '-f', 'mp4']
-    base_cmd = [ffmpeg, '-y', '-nostdin', '-v', 'error', '-xerror', '-copyts']
+    # 与整片核验保持相同的帧序，避免选区结束后遇到分辨率变化时重复 trim。
+    base_cmd = [ffmpeg, '-y', '-nostdin', '-v', 'error', '-xerror', '-copyts',
+                '-reinit_filter:v', '0', *_video_input_args(video_path)]
     eff_workers = min(4, max(1, int(export_workers))) if export_workers is not None else 1
     used_workers = 1
     with tempfile.TemporaryDirectory(
@@ -617,15 +590,18 @@ def _export_exact_ranges(video_path, output_path, ranges, quality, use_gpu, gpu_
                 )
                 else []
             )
+            enc_name = encode_args[1] if len(encode_args) > 1 else ''
             cmd = [*base_cmd, '-err_detect', 'explode', *in_threads, '-i', video_path,
-                   '-filter_complex_script', script, '-map', '[outv]', '-an', *encode_args,
-                   '-bf:v', '0', '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
+                   '-/filter_complex', script, '-map', '[outv]', '-an', *encode_args,
+                   *_no_bframes_args(enc_name), '-fps_mode:v', 'passthrough', '-enc_time_base:v', f'1/{scale}',
                    '-/bsf:v', timing, *mp4_args, '-progress', 'pipe:1', video_only]
             _check_export_cancelled(cancel_event)
             if status_cb:
                 status_cb(f'按源帧编码中（{encode_args[1]}）…')
             ok, error = _resolve_hook("_run_ffmpeg_progress", _run_ffmpeg_progress, _ORIG_RUN_FFMPEG_PROGRESS, "exporter.common")(cmd, frame_count, progress_cb, cancel_event,
                                              ratio_span=0.9, timeout=14400.0)
+            if _is_source_corrupt_error_text(error):
+                raise SourceCorruptError(f'源视频已损坏或被截断，按原片绝对帧号导出失败：{error}')
             if not ok or error:
                 raise RuntimeError(f'按原片绝对帧号导出失败：{error}')
 

@@ -28,7 +28,7 @@ import gpu_caps
 import matcher as matcher_mod
 import pause_rules
 from frame_types import FRAME_TYPE_NORMAL, FRAME_TYPE_PAUSE
-from media_utils import sanitize_cv_fps, sanitize_cv_total_frames
+from media_utils import ffmpeg_log_line, sanitize_cv_fps, sanitize_cv_total_frames
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -253,6 +253,29 @@ _SHOWINFO_FRAME_RE = re.compile(
 _STDERR_LEVEL_RE = re.compile(
     rb'^(?:\[[^\]\r\n]+\]\s*){0,8}\[(panic|fatal|error|warning|info|verbose|debug|trace)\](?:\s|$)'
 )
+_TRUNCATION_STDERR_MARKERS = (
+    b"file ended prematurely",
+    b"unexpected eof",
+    b"premature end",
+    b"truncating packet",
+    b"partial file",
+    b"corrupt input packet",
+    b"invalid data found when processing input",
+)
+
+
+def _is_benign_rawvideo_dts_line(stripped: bytes) -> bool:
+    low = stripped.lower()
+    return stripped.startswith(b"[rawvideo") and (
+        b"non monotonically increasing dts" in low or b"non-monotonic dts" in low
+    )
+
+
+def _is_truncation_stderr_line(stripped: bytes) -> bool:
+    if not stripped or _is_benign_rawvideo_dts_line(stripped):
+        return False
+    low = stripped.lower()
+    return any(marker in low for marker in _TRUNCATION_STDERR_MARKERS)
 
 
 class FfmpegGraySource(GrayFrameSource):
@@ -305,7 +328,9 @@ class FfmpegGraySource(GrayFrameSource):
             self.cmd[self.cmd.index('-loglevel') + 1] = 'level+info'
             self.cmd[1:1] = ['-copyts', '-nostats']
             filter_index = self.cmd.index('-vf') + 1
-            self.cmd[filter_index] = 'showinfo=checksum=0,' + self.cmd[filter_index]
+            # -frames:v 仅限制输出。FFmpeg 9 会多送一帧进滤镜，导致缓存比实解帧更多。
+            limit = f'trim=end_frame={cmd_frames},' if cmd_frames is not None else ''
+            self.cmd[filter_index] = limit + 'showinfo=checksum=0,' + self.cmd[filter_index]
             self.cmd[-1:-1] = ['-enc_time_base:v', 'demux']
         self.timeout_s = max(180.0, 120.0 + float(max(self.total, 0)) * 0.06)
 
@@ -316,6 +341,7 @@ class FfmpegGraySource(GrayFrameSource):
         self._stderr_lock = threading.Lock()
         self._stderr_err_tail = bytearray()
         self._stderr_info_tail = bytearray()
+        self._truncation_error: str = ""
         self._clock_tb: Fraction | None = None
         self._clock_dims: tuple[int, int] | None = None
         self._clock_pts: list[int] = []
@@ -334,6 +360,7 @@ class FfmpegGraySource(GrayFrameSource):
         if self._capture_video_clock:
             self._stderr_err_tail.clear()
             self._stderr_info_tail.clear()
+            self._truncation_error = ""
             self._clock_tb = None
             self._clock_dims = None
             self._clock_pts = []
@@ -370,6 +397,7 @@ class FfmpegGraySource(GrayFrameSource):
         try:
             for raw_line in stream:
                 for part in raw_line.split(b'\r'):
+                    part = ffmpeg_log_line(part)
                     lvl_match = _STDERR_LEVEL_RE.match(part.lstrip())
                     if lvl_match is not None:
                         last_level = lvl_match.group(1).decode("ascii")
@@ -429,19 +457,21 @@ class FfmpegGraySource(GrayFrameSource):
                         if eff_level in ("panic", "fatal"):
                             self._clock_bad = True
                         elif eff_level == "error":
-                            low = stripped.lower()
-                            is_benign_rawvideo_dts = (
-                                stripped.startswith(b"[rawvideo")
-                                and (
-                                    b"non monotonically increasing dts" in low
-                                    or b"non-monotonic dts" in low
-                                )
-                            )
+                            is_benign_rawvideo_dts = _is_benign_rawvideo_dts_line(stripped)
                             if not is_benign_rawvideo_dts:
                                 self._clock_bad = True
+                        is_trunc = (
+                            eff_level in ("panic", "fatal", "error", "warning", "")
+                            and not is_benign_rawvideo_dts
+                            and _is_truncation_stderr_line(stripped)
+                        )
+                        if is_trunc:
+                            self._clock_bad = True
                         line_bytes = stripped + b'\n'
                         with self._stderr_lock:
-                            if eff_level in ("warning", "info", "verbose", "debug", "trace") or is_benign_rawvideo_dts:
+                            if is_trunc and not self._truncation_error:
+                                self._truncation_error = stripped.decode("utf-8", errors="replace")
+                            if (eff_level in ("warning", "info", "verbose", "debug", "trace") or is_benign_rawvideo_dts) and not is_trunc:
                                 self._append_tail(self._stderr_info_tail, line_bytes)
                             else:
                                 self._append_tail(self._stderr_err_tail, line_bytes)
@@ -452,6 +482,33 @@ class FfmpegGraySource(GrayFrameSource):
                     self._stderr_err_tail,
                     f"stderr_reader error: {exc}\n".encode("utf-8", errors="replace"),
                 )
+
+    def _find_truncation_error(self) -> str:
+        if self._stderr_file is None:
+            with self._stderr_lock:
+                return self._truncation_error
+        try:
+            self._stderr_file.flush()
+            self._stderr_file.seek(0, os.SEEK_SET)
+            carry = b""
+            while True:
+                chunk = self._stderr_file.read(65536)
+                if not chunk:
+                    break
+                data = carry + chunk.replace(b"\r", b"\n")
+                parts = data.split(b"\n")
+                carry = parts.pop()
+                for part in parts:
+                    stripped = part.strip()
+                    if _is_truncation_stderr_line(stripped):
+                        return stripped.decode("utf-8", errors="replace")
+            if carry:
+                stripped = carry.strip()
+                if _is_truncation_stderr_line(stripped):
+                    return stripped.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+        return ""
 
     def _stderr_tail(self, *, include_info: bool = False) -> str:
         if self._stderr_file is None:
@@ -552,6 +609,9 @@ class FfmpegGraySource(GrayFrameSource):
                                 errors = self._stderr_tail(include_info=True).strip()
                                 raise RuntimeError(
                                     "FFmpeg 未解码任何帧" + (f": {errors[:300]}" if errors else ""))
+                            trunc_err = self._find_truncation_error().strip()
+                            if trunc_err:
+                                raise RuntimeError(f"视频文件可能已截断或损坏: {trunc_err[:300]}")
                             errors = self._stderr_tail(include_info=False).strip()
                             if errors:
                                 app_core.warn(f"FFmpeg 解码警告: {errors[:300]}", "pipeline")

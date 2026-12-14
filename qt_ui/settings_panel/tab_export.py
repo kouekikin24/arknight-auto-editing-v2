@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -22,8 +24,9 @@ from PySide6.QtWidgets import (
 )
 
 import app_core
-from qt_ui.theme import ToggleSwitch, repolish, style_combo_popup
+from qt_ui.theme import ToggleSwitch, repolish, style_combo_popup, vector_icon
 
+from .controls import _ElidedLabel
 from .helpers import (
     _BITRATE_MODE_ITEMS,
     _compact_combo,
@@ -45,7 +48,11 @@ class _ExportTabMixin:
     def _build_export(self, tab: QWidget) -> None:
         self.export_scroll, content, lay = self._wrap_tab_scroll(tab, spacing=4, margins=(2, 2, 4, 4))
 
-        lay.addWidget(_mk_sec_header("整段剪辑导出", content, first=True))
+        self.whole_export_header_lbl = _mk_sec_header("导出设置与整段成片", content, first=True)
+        self.whole_export_header_lbl.setToolTip(
+            "上方输出路径、码率与编码参数由「导出整段视频」和「导出原速分段」共同使用"
+        )
+        lay.addWidget(self.whole_export_header_lbl)
         c1, c1_lay = _mk_card(content, (6, 6, 6, 6))
         c1_lay.setSpacing(3)
 
@@ -56,6 +63,7 @@ class _ExportTabMixin:
         self.output_edit = QLineEdit()
         self.output_edit.setMinimumWidth(60)
         self.output_edit.setPlaceholderText("默认：原视频同目录 _clipped.mp4")
+        self.output_edit.textChanged.connect(self._refresh_seg_hint)
         out_row.addWidget(self.output_edit, 1)
         self.browse_output_btn = QPushButton("浏览")
         self.browse_output_btn.setProperty("role", "subtle")
@@ -129,8 +137,10 @@ class _ExportTabMixin:
         exp_btn_row = QHBoxLayout()
         exp_btn_row.setContentsMargins(4, 2, 4, 1)
         exp_btn_row.setSpacing(5)
-        self.export_btn = QPushButton("导出整段剪辑视频")
+        self.export_btn = QPushButton("导出整段视频")
         self.export_btn.setProperty("role", "primary")
+        self.export_btn.setIconSize(QSize(13, 13))
+        self.export_btn.setToolTip("按时间轴裁剪暂停，并应用 1×/0.2× 自动倍速合并导出为单个成片")
         self.export_btn.clicked.connect(self._on_export)
         exp_btn_row.addWidget(self.export_btn, 1)
         self.cancel_export_btn = QPushButton("取消")
@@ -159,10 +169,15 @@ class _ExportTabMixin:
         c1_lay.addLayout(p1_col)
         lay.addWidget(c1)
 
-        lay.addWidget(_mk_sec_header("碎片化分段独立导出（多线程极速秒切）", content))
+        self.seg_export_header_lbl = _mk_sec_header("分段独立导出（原速素材）", content)
+        self.seg_export_header_lbl.setToolTip(
+            "按裁剪点拆分为多个独立原速素材，不套用 1×/0.2× 自动倍速，适合导入剪映 / PR 二次剪辑"
+        )
+        lay.addWidget(self.seg_export_header_lbl)
         c2, c2_lay = _mk_card(content, (6, 6, 6, 6))
         c2_lay.setSpacing(3)
-        self.seg_hint_lbl = _mk_label("不合并，保存至「原片名_segments/」", muted=True, wrap=True)
+        self.seg_hint_lbl = _ElidedLabel("原速拆段不合并 → 「<输出名>_segments/」")
+        self.seg_hint_lbl.setProperty("muted", "true")
         self.seg_hint_lbl.setContentsMargins(4, 1, 4, 1)
         c2_lay.addWidget(self.seg_hint_lbl)
         c2_lay.addWidget(_mk_hline())
@@ -176,7 +191,12 @@ class _ExportTabMixin:
         seg_btn_row = QHBoxLayout()
         seg_btn_row.setContentsMargins(4, 2, 4, 1)
         seg_btn_row.setSpacing(5)
-        self.segment_export_btn = QPushButton("一键导出所有分段碎片")
+        self.segment_export_btn = QPushButton("导出原速分段")
+        self.segment_export_btn.setProperty("role", "accentSoft")
+        self.segment_export_btn.setIconSize(QSize(13, 13))
+        self.segment_export_btn.setToolTip(
+            "按裁剪点原速拆段不合并（不套用 1×/0.2× 自动倍速），保存至上方所示目录"
+        )
         self.segment_export_btn.clicked.connect(self._on_segment_export)
         seg_btn_row.addWidget(self.segment_export_btn, 1)
         self.cancel_segment_btn = QPushButton("取消")
@@ -184,6 +204,11 @@ class _ExportTabMixin:
         self.cancel_segment_btn.setEnabled(False)
         self.cancel_segment_btn.clicked.connect(self._on_cancel_segment_export)
         seg_btn_row.addWidget(self.cancel_segment_btn)
+        self.open_seg_folder_btn = QPushButton("打开目录")
+        self.open_seg_folder_btn.setProperty("role", "subtle")
+        self.open_seg_folder_btn.setToolTip("打开分段输出目录")
+        self.open_seg_folder_btn.clicked.connect(self._open_segment_folder)
+        seg_btn_row.addWidget(self.open_seg_folder_btn)
         c2_lay.addLayout(seg_btn_row)
 
         p2_col = QVBoxLayout()
@@ -204,12 +229,73 @@ class _ExportTabMixin:
 
         self._refresh_presets()
         self._sync_bitrate_mode_ui()
+        self._refresh_seg_hint()
+        self._sync_export_button_icons()
 
     def set_output_path(self, path: str) -> None:
         self.output_edit.setText(str(path or ""))
 
     def output_path(self) -> str:
         return self.output_edit.text().strip()
+
+    def segment_output_dir(self) -> str:
+        out = self.output_path()
+        if not out:
+            return ""
+        out_root = os.path.dirname(os.path.abspath(out)) or os.getcwd()
+        base = os.path.splitext(os.path.basename(out))[0] or "segments"
+        return os.path.join(out_root, f"{base}_segments")
+
+    def _refresh_seg_hint(self, *_args: object) -> None:
+        if self._closing or not hasattr(self, "seg_hint_lbl"):
+            return
+        out = self.output_path()
+        if not out:
+            self.seg_hint_lbl.setText("原速拆段不合并 → 「<输出名>_segments/」")
+            self.seg_hint_lbl.setToolTip(
+                "分段目录根据上方「输出路径」自动生成（<输出名>_segments/）；请先设置输出路径"
+            )
+            return
+        base = os.path.splitext(os.path.basename(out))[0] or "segments"
+        seg_dir = self.segment_output_dir()
+        self.seg_hint_lbl.setText(f"原速拆段不合并 → 「{base}_segments/」")
+        self.seg_hint_lbl.setToolTip(
+            f"分段输出目录：{seg_dir}\n按裁剪点原速拆段不合并，不套用 1×/0.2× 自动倍速"
+        )
+
+    def _build_export_btn_icon(self, kind: str, normal_col: str, disabled_col: str) -> QIcon:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        mk = _resolve_hook("vector_icon", vector_icon)
+        sz = QSize(13, 13)
+        icon = QIcon()
+        icon.addPixmap(mk(kind, normal_col, 13, dpr=dpr).pixmap(sz, dpr), QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(mk(kind, disabled_col, 13, dpr=dpr).pixmap(sz, dpr), QIcon.Mode.Disabled, QIcon.State.Off)
+        return icon
+
+    def _sync_export_button_icons(self) -> None:
+        if self._closing or not hasattr(self, "export_btn"):
+            return
+        pal = getattr(self, "_palette", {}) or {}
+        accent_fg = pal.get("accent_fg", "#FFFFFF")
+        accent_soft_fg = pal.get("accent_soft_fg", "#93BCFF")
+        disabled_fg = pal.get("disabled_fg", "#585864")
+        whole_running = self.export_btn.property("active") == "true"
+        self.export_btn.setIcon(
+            self._build_export_btn_icon(
+                "export_whole",
+                accent_fg,
+                accent_fg if whole_running else disabled_fg,
+            )
+        )
+        if hasattr(self, "segment_export_btn"):
+            seg_running = self.segment_export_btn.property("active") == "true"
+            self.segment_export_btn.setIcon(
+                self._build_export_btn_icon(
+                    "export_segments",
+                    accent_fg if seg_running else accent_soft_fg,
+                    accent_fg if seg_running else disabled_fg,
+                )
+            )
 
     def _browse_output(self) -> None:
         p, _ = QFileDialog.getSaveFileName(
@@ -260,6 +346,29 @@ class _ExportTabMixin:
             QMessageBox.critical(self, "无法打开文件夹", f"无法打开输出文件夹：\n{exc}")
             return
         QMessageBox.information(self, "提示", "输出文件或所在目录尚不存在。")
+
+    def _open_segment_folder(self) -> None:
+        seg_dir = self.segment_output_dir()
+        if not seg_dir:
+            QMessageBox.information(self, "提示", "请先设置输出路径（用于确定分段输出目录）。")
+            return
+        try:
+            abs_seg = os.path.normpath(os.path.abspath(seg_dir))
+            if os.path.isdir(abs_seg):
+                if sys.platform == "win32":
+                    os.startfile(abs_seg)
+                else:
+                    QMessageBox.information(self, "分段输出目录", abs_seg)
+                return
+        except OSError as exc:
+            app_core.warn(f"打开分段输出文件夹失败：{exc}", "settings")
+            QMessageBox.critical(self, "无法打开文件夹", f"无法打开分段输出文件夹：\n{exc}")
+            return
+        QMessageBox.information(
+            self,
+            "提示",
+            f"分段输出目录尚不存在（请先执行「导出原速分段」）：\n{seg_dir}",
+        )
 
     def _bitrate_mode_key(self) -> str:
         data = self.bitrate_mode_combo.currentData()
@@ -324,6 +433,7 @@ class _ExportTabMixin:
         self.export_btn.setEnabled(not running)
         self.export_btn.setProperty("active", "true" if running else "false")
         repolish(self.export_btn)
+        self._sync_export_button_icons()
         self.cancel_export_btn.setEnabled(bool(running))
         if not running and self.export_progress_bar.maximum() == 0:
             self.export_progress_bar.setRange(0, 100)
@@ -342,6 +452,7 @@ class _ExportTabMixin:
         self.segment_export_btn.setEnabled(not running)
         self.segment_export_btn.setProperty("active", "true" if running else "false")
         repolish(self.segment_export_btn)
+        self._sync_export_button_icons()
         self.cancel_segment_btn.setEnabled(bool(running))
         if not running and self.seg_progress_bar.maximum() == 0:
             self.seg_progress_bar.setRange(0, 100)

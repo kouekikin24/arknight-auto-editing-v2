@@ -73,6 +73,8 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "sash_right_width": 360,
     "last_video_dir": "",
     "preview_speed": "1x",
+    "preview_audio_enabled": True,
+    "preview_audio_volume": 80,
     "skip_trimmed": True,
     "show_frame_overlay": True,
     "osd_position": "top_left",
@@ -353,6 +355,7 @@ def _sanitize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
     out["shortcuts_expanded"] = sc_exp if isinstance(sc_exp, bool) else True
 
     for bkey in (
+        "preview_audio_enabled",
         "skip_trimmed",
         "show_frame_overlay",
         "speedup_1x",
@@ -408,6 +411,20 @@ def _sanitize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
             out[fkey] = fv if math.isfinite(fv) else DEFAULT_UI_PREFS[fkey]
         else:
             out[fkey] = DEFAULT_UI_PREFS[fkey]
+
+    pav_raw = out.get("preview_audio_volume")
+    if isinstance(pav_raw, (int, float)) and not isinstance(pav_raw, bool):
+        try:
+            pav_f = float(pav_raw)
+            out["preview_audio_volume"] = (
+                max(1, min(100, int(round(pav_f))))
+                if math.isfinite(pav_f)
+                else DEFAULT_UI_PREFS["preview_audio_volume"]
+            )
+        except (TypeError, ValueError, OverflowError):
+            out["preview_audio_volume"] = DEFAULT_UI_PREFS["preview_audio_volume"]
+    else:
+        out["preview_audio_volume"] = DEFAULT_UI_PREFS["preview_audio_volume"]
 
     for ikey in (
         "batch_size",

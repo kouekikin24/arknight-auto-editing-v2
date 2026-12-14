@@ -5,8 +5,6 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from math import isfinite
-import os
-import stat
 import subprocess
 import sys
 
@@ -14,24 +12,10 @@ import cv2
 import numpy as np
 
 from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X
+from media_utils import VideoFileKey, video_file_key
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _NO_TIMESTAMP = -(1 << 63)
-
-VideoFileKey = tuple[str, int, int, int, int]
-
-
-def video_file_key(path: str) -> VideoFileKey | None:
-    """绑定路径、文件身份及内容元数据，供时钟缓存和预览索引复用。"""
-    if not path:
-        return None
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or not st.st_ino:
-        return None
-    return (os.path.normcase(os.path.abspath(path)), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 # ---------- 命令类型常量（导出供外部使用）----------
 CMD_SEEK        = 'seek'         # 精确 seek，播放时应用裁剪区跳过
@@ -185,15 +169,183 @@ def _hit_matches_frame(hit: int | tuple[int, int] | None, frame_idx: int) -> boo
     return hit == frame_idx
 
 
-def _speed_step(cur: int, speed_segs: list,
-                speedup_1x: bool, speedup_02: bool, factor_02: int) -> int:
+def _first_skip_in_span(
+    start_pos: int,
+    target_pos: int,
+    merged_segs: tuple,
+    merged_starts: tuple,
+) -> tuple[int, int | None]:
+    """若 [start_pos, target_pos] 内遇到跳过区间 [ti, to)，返回 (to, ti)；否则返回 (target_pos, None)。"""
+    if not merged_segs or target_pos < start_pos:
+        return target_pos, None
+    idx = bisect_left(merged_starts, start_pos)
+    if idx > 0 and merged_segs[idx - 1][1] > start_pos:
+        idx -= 1
+    if idx < len(merged_segs):
+        ti, to = merged_segs[idx]
+        if ti <= target_pos and to > start_pos:
+            return to, ti
+    return target_pos, None
+
+
+def _speed_step_with_end(
+    cur: int,
+    speed_segs: list | tuple,
+    speedup_1x: bool,
+    speedup_02: bool,
+    factor_02: int,
+) -> tuple[int, int | None]:
+    """返回 (步长, 当前生效加速段闭区间终点 e)；未命中生效加速段时返回 (1, None)。"""
     for s, e, t in speed_segs:
         if s <= cur <= e:
             if t == FRAME_TYPE_1X and speedup_1x:
-                return 2
-            if t == FRAME_TYPE_0_2X and speedup_02:
-                return max(2, factor_02)
-    return 1
+                return 2, e
+            if t == FRAME_TYPE_0_2X and speedup_02 and factor_02 > 1:
+                return max(2, factor_02), e
+    return 1, None
+
+
+def _speed_step(cur: int, speed_segs: list,
+                speedup_1x: bool, speedup_02: bool, factor_02: int) -> int:
+    return _speed_step_with_end(cur, speed_segs, speedup_1x, speedup_02, factor_02)[0]
+
+
+def _align_speedup_pos(
+    cur: int,
+    speed_segs: list | tuple,
+    merged_skip_segs: tuple,
+    merged_skip_starts: tuple,
+    speedup_1x: bool,
+    speedup_02: bool,
+    factor_02: int,
+    *,
+    skip_trim: bool = True,
+) -> tuple[int, int, int | None]:
+    """在生效加速段内把 cur 对齐到与 build_delete_set 一致的下一个保留帧。
+
+    返回 (aligned_pos, s_step, run_end)。未命中生效加速段时返回 (cur, 1, None)。
+    """
+    matched_t = None
+    seg_s = seg_e = 0
+    step = 1
+    for s, e, t in speed_segs:
+        if s <= cur <= e:
+            if t == FRAME_TYPE_1X and speedup_1x:
+                step, seg_s, seg_e, matched_t = 2, int(s), int(e), t
+                break
+            if t == FRAME_TYPE_0_2X and speedup_02 and factor_02 > 1:
+                step, seg_s, seg_e, matched_t = max(2, int(factor_02)), int(s), int(e), t
+                break
+    if matched_t is None:
+        return cur, 1, None
+
+    # 合并相邻同类型加速段（与 analyzer._speedup_mask 按状态连续区间计数保持一致）
+    same_type = [(int(s), int(e)) for s, e, t in speed_segs if t == matched_t and int(s) <= int(e)]
+    run_start, run_end = seg_s, seg_e
+    if len(same_type) > 1:
+        same_type.sort()
+        cur_s, cur_e = same_type[0]
+        for si, ei in same_type[1:]:
+            if si <= cur_e + 1:
+                if ei > cur_e:
+                    cur_e = ei
+            else:
+                if cur_s <= cur <= cur_e:
+                    break
+                cur_s, cur_e = si, ei
+        run_start, run_end = cur_s, cur_e
+    if skip_trim and merged_skip_segs:
+        idx = bisect_right(merged_skip_starts, cur)
+        if idx > 0 and merged_skip_segs[idx - 1][1] > run_start:
+            run_start = int(merged_skip_segs[idx - 1][1])
+        if idx < len(merged_skip_segs) and merged_skip_segs[idx][0] - 1 < run_end:
+            run_end = int(merged_skip_segs[idx][0]) - 1
+    if cur < run_start or cur > run_end:
+        return cur, step, run_end
+    rem = (cur - run_start) % step
+    if rem == 0:
+        return cur, step, run_end
+    nxt = cur + (step - rem)
+    return (nxt if nxt <= run_end else run_end + 1), step, run_end
+
+
+def _normal_pts_frame_dur(
+    pts_idx: PreviewPtsIndex | None,
+    read_pos: int,
+    end_pos: int,
+    total: int,
+    base_frame_dur: float,
+    speed_mult: float,
+    *,
+    auto_step: int = 1,
+    preview_step: int = 1,
+    kept_positions: list[int] | None = None,
+) -> float:
+    """普通预览模式：已校准 PreviewPtsIndex 有效时按真实 PTS 跨度控速，异常或缺失时回退平均帧率。"""
+    fallback = base_frame_dur * speed_mult
+    if pts_idx is None or not getattr(pts_idx, "calibrated", False):
+        return fallback
+    pts = getattr(pts_idx, "pts", None)
+    tb_ms = getattr(pts_idx, "time_base_ms", None)
+    if not pts or tb_ms is None or isinstance(tb_ms, (bool, str, bytes)):
+        return fallback
+    try:
+        tb_val = float(tb_ms)
+    except (OverflowError, TypeError, ValueError):
+        return fallback
+    if not isfinite(tb_val) or tb_val <= 0.0:
+        return fallback
+    n_pts = len(pts)
+    if total > 0 and abs(n_pts - total) > max(16, int(total * 0.01)):
+        return fallback
+    if not (0 <= read_pos < n_pts):
+        return fallback
+    eff_end = max(read_pos + 1, int(end_pos))
+    eff_auto_step = max(1, int(auto_step))
+    eff_preview_step = max(1, int(preview_step))
+
+    def _tail_last_ms() -> float:
+        last_ms = getattr(pts_idx, "last_duration_ms", None)
+        if (
+            last_ms is not None
+            and not isinstance(last_ms, bool)
+            and isfinite(float(last_ms))
+            and 0.0 <= float(last_ms) <= 3_600_000.0
+        ):
+            return float(last_ms)
+        return base_frame_dur * 1000.0
+
+    try:
+        if kept_positions is not None or eff_auto_step > 1:
+            positions = (range(read_pos, min(eff_end, n_pts), eff_auto_step)
+                         if kept_positions is None else [pos for pos in kept_positions if pos < n_pts])
+            if not positions:
+                return fallback
+            retained_sec = 0.0
+            for pos in positions:
+                if pos + 1 < n_pts:
+                    dt_ticks = pts[pos + 1] - pts[pos]
+                    if dt_ticks < 0:
+                        return fallback
+                    retained_sec += float(dt_ticks) * tb_val / 1000.0
+                else:
+                    retained_sec += _tail_last_ms() / 1000.0
+            raw_dur_sec = retained_sec / eff_preview_step
+        elif eff_end < n_pts:
+            delta_ticks = pts[eff_end] - pts[read_pos]
+            span_frames = eff_end - read_pos
+            raw_dur_sec = (float(delta_ticks) * tb_val / 1000.0) / float(span_frames)
+        else:
+            tail_ticks = pts[n_pts - 1] - pts[read_pos]
+            if tail_ticks < 0:
+                return fallback
+            span_frames = max(1, n_pts - read_pos)
+            raw_dur_sec = (float(tail_ticks) * tb_val + _tail_last_ms()) / 1000.0 / float(span_frames)
+    except (OverflowError, TypeError, ValueError):
+        return fallback
+    if not isfinite(raw_dur_sec) or raw_dur_sec < 0.0 or raw_dur_sec > 3600.0:
+        return fallback
+    return raw_dur_sec * speed_mult
 
 
 def _resolve_hook(name: str, local_obj, orig_obj, owner_mod: str | None = None):

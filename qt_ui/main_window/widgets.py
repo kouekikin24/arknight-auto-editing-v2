@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtWidgets import QComboBox, QLayout, QLayoutItem, QWidget
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QContextMenuEvent, QGuiApplication, QWheelEvent
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QLabel,
+    QLayout,
+    QLayoutItem,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
 
-from qt_ui.theme import style_combo_popup
+from qt_ui.theme import DARK_PALETTE, repolish, style_combo_popup
 
-from .helpers import _resolve_hook
+from .helpers import _mk_label, _resolve_hook
 
 
 class _TransportFlowLayout(QLayout):
@@ -238,3 +249,172 @@ class _CompactSpeedComboBox(QComboBox):
         if v is not None:
             v.setMinimumWidth(self._popup_min_w)
         super().showPopup()
+
+
+class _AudioSpeakerButton(QPushButton):
+    """底部播控栏 30px 紧凑喇叭按钮：左键静音、悬停/右键展开竖向音量浮层、滚轮微调。"""
+
+    hover_entered = Signal()
+    hover_left = Signal()
+    popup_toggle_requested = Signal()
+    wheel_step = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self.setProperty("audioBtn", "true")
+        self.setProperty("audioState", "active")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedWidth(32)
+        self.setIconSize(QSize(15, 15))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().enterEvent(event)
+        if self.isEnabled():
+            self.hover_entered.emit()
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        self.hover_left.emit()
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        if self.isEnabled():
+            self.popup_toggle_requested.emit()
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if not self.isEnabled():
+            event.ignore()
+            return
+        dy = event.angleDelta().y()
+        if dy != 0:
+            self.wheel_step.emit(1 if dy > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _VolumeSlider(QSlider):
+    """竖向音量滑块：滚轮统一走 ±5% 状态机（与喇叭按钮、浮层背景完全一致）。"""
+
+    wheel_step = Signal(int)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        dy = event.angleDelta().y()
+        if dy != 0:
+            self.wheel_step.emit(1 if dy > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _VolumePopup(QWidget):
+    """无焦点夺取的竖向圆角音量浮层（悬停/右键弹出，不挡快捷键，零直角泄露）。"""
+
+    slider_value_changed = Signal(int)
+    slider_released = Signal()
+    wheel_step = Signal(int)
+    hover_entered = Signal()
+    hover_left = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._syncing = False
+        self._palette: dict[str, str] = dict(DARK_PALETTE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._card = QFrame(self)
+        self._card.setProperty("volPopupCard", "true")
+        self._card.setFixedWidth(48)
+        card_lay = QVBoxLayout(self._card)
+        card_lay.setContentsMargins(5, 8, 5, 10)
+        card_lay.setSpacing(6)
+        card_lay.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        self.pct_label: QLabel = _mk_label("80%", monospace=True)
+        self.pct_label.setParent(self._card)
+        self.pct_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pct_label.setFixedWidth(38)
+        card_lay.addWidget(self.pct_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.slider = _VolumeSlider(Qt.Orientation.Vertical, self._card)
+        self.slider.setRange(0, 100)
+        self.slider.setValue(80)
+        self.slider.setSingleStep(5)
+        self.slider.setPageStep(10)
+        self.slider.setFixedSize(22, 92)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.slider.setProperty("volState", "active")
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        self.slider.sliderReleased.connect(self.slider_released.emit)
+        self.slider.wheel_step.connect(self.wheel_step.emit)
+        card_lay.addWidget(self.slider, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        root.addWidget(self._card)
+        self.adjustSize()
+
+    def _on_slider_changed(self, value: int) -> None:
+        if self._syncing:
+            return
+        self.slider_value_changed.emit(int(value))
+
+    def sync_visual(self, *, display_vol: int, muted: bool, auto_muted: bool, pal: dict[str, str]) -> None:
+        self._palette = dict(pal)
+        state = "muted" if muted else ("autoMuted" if auto_muted else "active")
+        self._syncing = True
+        try:
+            self.slider.setValue(max(0, min(100, int(display_vol))))
+        finally:
+            self._syncing = False
+        self.pct_label.setText(f"{max(0, min(100, int(display_vol)))}%")
+        self.pct_label.setProperty("muted", "true" if muted else "false")
+        repolish(self.pct_label)
+        self.slider.setProperty("volState", state)
+        repolish(self.slider)
+        repolish(self._card)
+
+    def show_above(self, anchor: QWidget) -> None:
+        self.adjustSize()
+        sz = self.sizeHint()
+        top_left = anchor.mapToGlobal(QPoint(0, 0))
+        x = top_left.x() + (anchor.width() - sz.width()) // 2
+        y = top_left.y() - sz.height() - 6
+        scr = QGuiApplication.screenAt(top_left) or QGuiApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+            x = max(avail.left() + 4, min(x, avail.right() - sz.width() - 4))
+            if y < avail.top() + 4:
+                y = top_left.y() + anchor.height() + 6
+        self.move(x, y)
+        self.show()
+        self.raise_()
+
+    def is_dragging(self) -> bool:
+        return bool(self.slider.isSliderDown())
+
+    def enterEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().enterEvent(event)
+        self.hover_entered.emit()
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        self.hover_left.emit()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        dy = event.angleDelta().y()
+        if dy != 0:
+            self.wheel_step.emit(1 if dy > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)

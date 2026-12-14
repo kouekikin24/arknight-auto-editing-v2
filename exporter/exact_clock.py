@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import struct
 import subprocess
 import threading
 import time
@@ -13,10 +15,20 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 
 import app_core
 import gpu_caps
+from media_utils import ffmpeg_log_line, mp4_display_tail_ticks
 
-from .common import _NO_WINDOW, _check_export_cancelled, _resolve_hook
+from .common import (
+    ProbeUnavailableError,
+    SourceCorruptError,
+    _NO_WINDOW,
+    _check_export_cancelled,
+    _is_source_corrupt_error_text,
+    _resolve_hook,
+    _video_input_args,
+)
 
 _HEAD_PTS_ANOMALY_LIMIT = 32
+_NO_TIMESTAMP = -(1 << 63)
 
 
 _SHOWINFO_TB_RE = re.compile(rb'config in time_base:\s*(\d+/\d+)')
@@ -41,6 +53,7 @@ class _VideoClock:
     audio_probed: bool = False
     truncated: bool = False
     tail_completed: bool = False
+    first_resize: int | None = None
 
 
 def _probe_audio_stream(ffmpeg, path, cancel_event):
@@ -69,6 +82,57 @@ def _probe_audio_stream(ffmpeg, path, cancel_event):
     return audio_rate, audio_time_base, audio_layout
 
 
+def _mp4_video_ends(path):
+    """Read the video track duration from the movie and media headers."""
+    with open(path, 'rb') as stream:
+        def boxes(bounds):
+            offset, end = bounds
+            while offset + 8 <= end:
+                stream.seek(offset)
+                size, tag = struct.unpack('>I4s', stream.read(8))
+                if size == 1:
+                    size, = struct.unpack('>Q', stream.read(8))
+                elif size == 0:
+                    size = end - offset
+                if offset + size > end or offset + size < stream.tell():
+                    raise ValueError('MP4 box size')
+                yield tag, (stream.tell(), offset + size)
+                offset += size
+
+        def header(bounds):
+            start, end = bounds
+            stream.seek(start)
+            data = stream.read(min(40, end - start))
+            if data[0] not in (0, 1):
+                raise ValueError('MP4 header version')
+            return data
+
+        def times(data):
+            if data[0] == 0:
+                return struct.unpack_from('>II', data, 12)
+            return struct.unpack_from('>IQ', data, 20)
+
+        try:
+            movie = dict(boxes((0, os.fstat(stream.fileno()).st_size)))[b'moov']
+            children = list(boxes(movie))
+            movie_scale, _ = times(header(dict(children)[b'mvhd']))
+            for tag, bounds in children:
+                if tag != b'trak':
+                    continue
+                track = dict(boxes(bounds))
+                media = dict(boxes(track[b'mdia']))
+                if header(media[b'hdlr'])[8:12] != b'vide':
+                    continue
+                media_scale, media_duration = times(header(media[b'mdhd']))
+                track_header = header(track[b'tkhd'])
+                fmt, pos = ('>I', 20) if track_header[0] == 0 else ('>Q', 28)
+                track_duration, = struct.unpack_from(fmt, track_header, pos)
+                return Fraction(track_duration, movie_scale), Fraction(media_duration, media_scale)
+        except (KeyError, ValueError, IndexError, ZeroDivisionError, struct.error) as exc:
+            raise RuntimeError('无法读取成片 MP4 视频轨的结束时间') from exc
+    raise RuntimeError('成片 MP4 中没有视频轨')
+
+
 def _run_clock_probe(cmd, cancel_event, stdout, stderr):
     """Run an FFmpeg timestamp probe subprocess with cancellation and error checking."""
     with subprocess.Popen(cmd, stdout=stdout, stderr=stderr, creationflags=_NO_WINDOW) as proc:
@@ -87,22 +151,10 @@ def _run_clock_probe(cmd, cancel_event, stdout, stderr):
                 proc.kill()
                 proc.wait()
         stderr.seek(0)
-        first_nonempty = ''
-        error = ''
+        err_state = ['', '']
         for raw_line in stderr:
-            for part in raw_line.split(b'\r'):
-                text = part.decode('utf-8', errors='replace').strip()
-                if not text:
-                    continue
-                if not first_nonempty:
-                    first_nonempty = text
-                if '[error]' in text or '[fatal]' in text or 'File ended prematurely' in text:
-                    error = text
-                    break
-            if error:
-                break
-        if not error and proc.returncode != 0:
-            error = first_nonempty
+            _scan_clock_stderr_line(raw_line, err_state)
+        error = err_state[1] or (err_state[0] if proc.returncode else '')
         return proc.returncode, error
 
 
@@ -113,17 +165,27 @@ def _format_clock_status(read_frames: int, total_frames: int | None) -> str:
     return f'校对原片精确时间戳… 已读 {read_frames} 帧'
 
 
+_LOG_LEVEL = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?\[(info|verbose|debug|trace|warning|error|fatal|panic)\]\s*")
+
+
 def _scan_clock_stderr_line(raw_line: bytes, err_state: list[str]) -> None:
-    """Record first non-empty stderr text and first fatal/error marker from a line."""
+    """Record first non-empty stderr text and first fatal/error marker (corrupt markers take precedence)."""
     for part in raw_line.split(b'\r'):
-        text = part.decode('utf-8', errors='replace').strip()
+        # FFmpeg 多行元数据的续行只有缩进和冒号，没有日志级别。
+        if part.startswith(b' ') and part.lstrip().startswith(b':'):
+            continue
+        text = ffmpeg_log_line(part).decode('utf-8', errors='replace').strip()
         if not text:
+            continue
+        level = _LOG_LEVEL.match(text)
+        if level and level[1] in ('info', 'verbose', 'debug', 'trace'):
             continue
         if not err_state[0]:
             err_state[0] = text
-        if not err_state[1] and (
-            '[error]' in text or '[fatal]' in text or 'File ended prematurely' in text
-        ):
+        if _is_source_corrupt_error_text(text):
+            if not _is_source_corrupt_error_text(err_state[1]):
+                err_state[1] = text
+        elif not err_state[1] and level and level[1] in ('error', 'fatal', 'panic'):
             err_state[1] = text
 
 
@@ -164,7 +226,7 @@ def _run_streaming_probe(cmd, cancel_event, stdout_target, stdout_reader_fn, std
         while proc.poll() is None:
             _check_export_cancelled(cancel_event)
             if time.monotonic() >= deadline:
-                raise RuntimeError('读取视频时间戳超时')
+                raise ProbeUnavailableError('读取视频时间戳超时')
             try:
                 proc.wait(timeout=0.25)
             except subprocess.TimeoutExpired:
@@ -174,7 +236,7 @@ def _run_streaming_probe(cmd, cancel_event, stdout_target, stdout_reader_fn, std
         readers_joined = True
         _check_export_cancelled(cancel_event)
         if any(t.is_alive() for t in readers):
-            raise RuntimeError('读取视频时间戳管道线程超时未退出')
+            raise ProbeUnavailableError('读取视频时间戳管道线程超时未退出')
         return proc.returncode
     finally:
         if proc.poll() is None:
@@ -201,21 +263,24 @@ def _read_video_clock_showinfo(ffmpeg, path, cancel_event, *, frame_limit=None,
     """Read raw decoded frame PTS via showinfo=checksum=0,setpts=N when wrapped_avframe rejects head PTS."""
     _check_export_cancelled(cancel_event)
     cmd = [ffmpeg, '-hide_banner', '-nostdin', '-nostats', '-v', 'level+info', '-xerror', '-err_detect', 'explode',
-           '-copyts', '-i', path, '-map', '0:v:0', '-an']
+           '-copyts', '-reinit_filter:v', '0', *_video_input_args(path), '-i', path, '-map', '0:v:0', '-an']
     if frame_limit is not None:
         cmd += ['-frames:v', str(frame_limit)]
-    cmd += ['-vf', 'showinfo=checksum=0,setpts=N', '-f', 'null', '-']
+    # showinfo 读取源显示刻度。空输出也沿用滤镜时基，避免 FFmpeg 9 把相邻 DTS 舍入到同一格。
+    cmd += ['-vf', 'showinfo=checksum=0,setpts=N', '-fps_mode:v', 'passthrough',
+            '-enc_time_base:v', 'filter', '-f', 'null', '-']
 
     err_state = ['', '']
     time_base = None
-    dimensions = ()
+    dimensions: tuple[bytes, ...] = ()
+    first_resize = None
     pts, dts, durations = [], [], []
     parse_err: Exception | None = None
     last_report: float | None = None
     probe_done = threading.Event()
 
     def _read_stderr(stream) -> None:
-        nonlocal time_base, dimensions, parse_err, last_report
+        nonlocal time_base, dimensions, first_resize, parse_err, last_report
         for raw_line in stream:
             _scan_clock_stderr_line(raw_line, err_state)
             if parse_err is not None:
@@ -243,8 +308,11 @@ def _read_video_clock_showinfo(ffmpeg, path, cancel_event, *, frame_limit=None,
                         pts.append(pts_val)
                         dts.append(pts_val)
                         durations.append(dur_val)
+                        size = match.group(4, 5)
                         if not dimensions:
-                            dimensions = (int(match.group(4)), int(match.group(5)))
+                            dimensions = size
+                        elif first_resize is None and dimensions != size:
+                            first_resize = frame_idx
                         if (
                             status_cb is not None
                             and not probe_done.is_set()
@@ -265,6 +333,8 @@ def _read_video_clock_showinfo(ffmpeg, path, cancel_event, *, frame_limit=None,
         probe_done.set()
     error = err_state[1] or (err_state[0] if rc != 0 else '')
     if rc != 0 or error:
+        if _is_source_corrupt_error_text(error):
+            raise SourceCorruptError(f'源视频已损坏或被截断（退出码 {rc}）：{error}')
         raise RuntimeError(f'读取视频时间戳失败（退出码 {rc}）：{error}')
     if parse_err is not None:
         raise parse_err
@@ -276,8 +346,8 @@ def _read_video_clock_showinfo(ffmpeg, path, cancel_event, *, frame_limit=None,
     _check_export_cancelled(cancel_event)
     return _VideoClock(
         time_base.denominator, pts, dts, durations, audio_rate,
-        dimensions, audio_time_base, audio_layout, audio_probed=probe_audio,
-        truncated=bool(frame_limit is not None and len(pts) >= frame_limit),
+        tuple(map(int, dimensions)), audio_time_base, audio_layout, audio_probed=probe_audio,
+        first_resize=first_resize, truncated=bool(frame_limit is not None and len(pts) >= frame_limit),
     )
 
 
@@ -287,7 +357,7 @@ def _read_video_clock(ffmpeg, path, cancel_event, *, decode, frame_limit=None,
     """Read integer frame or packet timestamps in units of 1/timescale of a second."""
     _check_export_cancelled(cancel_event)
     cmd = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'level+warning', '-xerror', '-err_detect', 'explode',
-           '-copyts', '-i', path, '-map', '0:v:0', '-an']
+           '-copyts', *_video_input_args(path), '-i', path, '-map', '0:v:0', '-an']
     if frame_limit is not None:
         cmd += ['-frames:v', str(frame_limit)]
     cmd += (['-c:v', 'wrapped_avframe', '-enc_time_base:v', 'demux', '-fps_mode:v', 'passthrough']
@@ -320,8 +390,8 @@ def _read_video_clock(ffmpeg, path, cancel_event, *, decode, frame_limit=None,
                     dimensions = tuple(map(int, line.partition(b':')[2].strip().split(b'x')))
                 elif line.startswith(b'0,') and time_base:
                     raw_dts, raw_pts, raw_duration = map(int, line.split(b',', 4)[1:4])
-                    pts.append(raw_pts * time_base.numerator)
-                    dts.append(raw_dts * time_base.numerator)
+                    pts.append(raw_pts if raw_pts == _NO_TIMESTAMP else raw_pts * time_base.numerator)
+                    dts.append(raw_dts if raw_dts == _NO_TIMESTAMP else raw_dts * time_base.numerator)
                     durations.append(raw_duration * time_base.numerator)
                     if (
                         decode
@@ -341,12 +411,23 @@ def _read_video_clock(ffmpeg, path, cancel_event, *, decode, frame_limit=None,
         for raw_line in stream:
             _scan_clock_stderr_line(raw_line, err_state)
 
+    run_probe = _resolve_hook("_run_streaming_probe", _run_streaming_probe, _ORIG_RUN_STREAMING_PROBE)
     try:
-        rc = _resolve_hook("_run_streaming_probe", _run_streaming_probe, _ORIG_RUN_STREAMING_PROBE)(cmd, cancel_event, subprocess.PIPE, _read_stdout, _read_stderr)
+        rc = run_probe(cmd, cancel_event, subprocess.PIPE, _read_stdout, _read_stderr)
+        # 部分 MP4 必须探测首包才能得到画面尺寸。只在尚未产生任何包、且无损坏证据时
+        # 退回完整探测，已读到的包或解码错误一律不重试。
+        if (not decode and rc and not ok_rows and parse_err is None and '-nofind_stream_info' in cmd
+                and not _is_source_corrupt_error_text(err_state[1])):
+            _check_export_cancelled(cancel_event)
+            cmd.remove('-nofind_stream_info')
+            time_base, dimensions, err_state = None, (), ['', '']
+            rc = run_probe(cmd, cancel_event, subprocess.PIPE, _read_stdout, _read_stderr)
     finally:
         probe_done.set()
     error = err_state[1] or (err_state[0] if rc != 0 else '')
     if rc != 0 or error:
+        if _is_source_corrupt_error_text(error):
+            raise SourceCorruptError(f'源视频已损坏或被截断（退出码 {rc}）：{error}')
         if decode and allow_nonmono_fallback and 'Non-monotonic DTS' in error:
             if ok_rows >= _HEAD_PTS_ANOMALY_LIMIT:
                 raise ValueError(
@@ -429,6 +510,16 @@ def _normalize_head_pts(pts: list[int], *, limit: int = _HEAD_PTS_ANOMALY_LIMIT)
     return fixed, overrides
 
 
+def _display_tail_ticks(path, first_pts, last_pts, duration, packet_pts, packet_durations, time_base):
+    packet_duration = packet_durations[-1]
+    if (packet_pts < last_pts and 0 < packet_duration < duration
+            and os.path.splitext(path)[1].lower() in ('.mp4', '.mov', '.m4v')):
+        track_ticks = min(_mp4_video_ends(path)) / time_base
+        return mp4_display_tail_ticks(first_pts, last_pts, duration, packet_pts, packet_duration,
+                                      track_ticks, packet_durations)
+    return duration
+
+
 def _complete_exact_clock_tail(ffmpeg, video_path, clock, export_audio, cancel_event):
     """Probe packet durations and append pts[N] to a cloned _VideoClock without mutating input."""
     if getattr(clock, 'truncated', False) or getattr(clock, 'tail_completed', False):
@@ -437,16 +528,25 @@ def _complete_exact_clock_tail(ffmpeg, video_path, clock, export_audio, cancel_e
     packets = _resolve_hook("_read_video_clock", _read_video_clock, _ORIG_READ_VIDEO_CLOCK)(
         ffmpeg, video_path, cancel_event, decode=False, probe_audio=need_audio_probe,
     )
-    last = Fraction(clock.pts[-1], clock.timescale)
-    tails = [
-        Fraction(duration, packets.timescale)
-        for pts, duration in zip(packets.pts, packets.durations)
-        if Fraction(pts, packets.timescale) == last and duration > 0
-    ]
-    if len(tails) != 1 or (tails[0] * clock.timescale).denominator != 1:
+    scale = Fraction(packets.timescale, clock.timescale)
+    last = clock.pts[-1] * scale
+    if os.path.splitext(video_path)[1].lower() == '.avi' and _NO_TIMESTAMP in packets.pts:
+        # AVI 的部分 B 帧包无显示时间戳。要求每张画面对应一个包，且全部时长印证末帧。
+        if not (len(clock.durations) == len(clock.pts) == len(packets.pts) == len(packets.durations)
+                and clock.durations[-1] > 0 and len(set(packets.durations)) == 1
+                and packets.durations[-1] == clock.durations[-1] * scale):
+            raise ValueError('无法从源视频轨确定末帧显示时长')
+        tail = packets.durations[-1]
+    else:
+        tails = [d for p, d in zip(packets.pts, packets.durations) if p == last and d > 0]
+        if len(tails) != 1:
+            raise ValueError('无法从源视频轨确定末帧显示时长')
+        tail = _display_tail_ticks(video_path, clock.pts[0] * scale, last, tails[0],
+                                   packets.pts[-1], packets.durations, Fraction(1, packets.timescale))
+    if (tail / scale).denominator != 1:
         raise ValueError('无法从源视频轨确定末帧显示时长')
     new_pts = list(clock.pts)
-    new_pts.append(new_pts[-1] + int(tails[0] * clock.timescale))
+    new_pts.append(new_pts[-1] + int(tail / scale))
     if clock.timescale > 2**31 - 1 or any(abs(pts) >= 2**52 for pts in (new_pts[0], new_pts[-1])):
         raise ValueError('源视频时间戳超出 MP4 精确导出范围')
     audio_rate = packets.audio_rate if need_audio_probe else getattr(clock, 'audio_rate', None)
@@ -526,7 +626,7 @@ def build_exact_clock_from_decoded(
 
 
 def _exact_source_clock(ffmpeg, video_path, ranges, export_audio, cancel_event,
-                        *, status_cb=None, total_frames=None):
+                        *, status_cb=None, total_frames=None, _verified_source=None):
     prior_end = _validate_exact_ranges(ranges)
     read_limit = max(prior_end + 1, _HEAD_PTS_ANOMALY_LIMIT + 1)
     clock_total = (
@@ -534,11 +634,20 @@ def _exact_source_clock(ffmpeg, video_path, ranges, export_audio, cancel_event,
         if (total_frames is not None and total_frames > 0)
         else total_frames
     )
-    clock = _resolve_hook("_read_video_clock", _read_video_clock, _ORIG_READ_VIDEO_CLOCK)(
-        ffmpeg, video_path, cancel_event, decode=True,
-        frame_limit=read_limit, allow_nonmono_fallback=True,
-        status_cb=status_cb, total_frames=clock_total,
-    )
+    # 两条路径使用相同的前缀长度，保留选区后一帧并覆盖片头异常窗口。
+    _check_export_cancelled(cancel_event)
+    clock = None
+    if _verified_source is not None:
+        clock = _verified_source.clock_prefix(video_path, ffmpeg, read_limit, export_audio)
+    if clock is None:
+        clock = _resolve_hook("_read_video_clock", _read_video_clock, _ORIG_READ_VIDEO_CLOCK)(
+            ffmpeg, video_path, cancel_event, decode=True,
+            frame_limit=read_limit, allow_nonmono_fallback=True,
+            status_cb=status_cb, total_frames=clock_total,
+        )
+    elif status_cb:
+        status_cb(_format_clock_status(len(clock.pts), clock_total))
+    _check_export_cancelled(cancel_event)
     if len(clock.pts) < prior_end:
         raise ValueError('待导出的区间超过了源视频的实际帧数')
     if any(left >= right for left, right in zip(clock.pts, clock.pts[1:])):
@@ -606,7 +715,7 @@ def ensure_exact_clock_audio(clock: _VideoClock, video_path: str, *,
 def prepare_exact_source_clock(video_path: str, max_end_frame: int, *,
                                export_audio: bool = True, ffmpeg_path: str | None = None,
                                cancel_event: threading.Event | None = None,
-                               status_cb=None, total_frames: int | None = None):
+                               status_cb=None, total_frames: int | None = None, _verified_source=None):
     """Pre-read and validate an immutable source video clock once for multi-segment exact exports."""
     ffmpeg = gpu_caps.resolve_ffmpeg_path(ffmpeg_path)
     eff_total = (
@@ -616,7 +725,7 @@ def prepare_exact_source_clock(video_path: str, max_end_frame: int, *,
     )
     return _resolve_hook("_exact_source_clock", _exact_source_clock, _ORIG_EXACT_SOURCE_CLOCK)(
         ffmpeg, video_path, [(0, int(max_end_frame))], export_audio, cancel_event,
-        status_cb=status_cb, total_frames=eff_total,
+        status_cb=status_cb, total_frames=eff_total, _verified_source=_verified_source,
     )
 
 _ORIG_COMPLETE_EXACT_CLOCK_TAIL = _complete_exact_clock_tail

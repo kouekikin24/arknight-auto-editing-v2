@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Any
-import math
 import time
 
 import cv2
 import numpy as np
 
+from media_utils import resolve_time_base_ratio as _resolve_time_base_ratio
 from frame_types import (
     FRAME_TYPE_0_2X,
     FRAME_TYPE_1X,
@@ -25,7 +25,8 @@ from .models import MANUAL_EDIT_SOURCES, _resolve_hook
 
 @contextmanager
 def _export_source(video: str, source_digest: str | None):
-    with _resolve_hook("protect_source", protect_source, _ORIG_PROTECT_SOURCE)(video) if source_digest is not None else nullcontext(video) as source:
+    guard = _resolve_hook("protect_source", protect_source, _ORIG_PROTECT_SOURCE)
+    with (guard(video) if source_digest is not None else guard(video, local_only=False)) as source:
         if source_digest is not None:
             from battle_scope import verify_source
             try:
@@ -210,35 +211,6 @@ def _speed_label(state: int) -> str:
     }.get(state, "other")
 
 
-def _resolve_time_base_ratio(tb: Any) -> tuple[bool, int, int, float] | None:
-    """解析 time_base（兼容 Fraction/有理数与 float）；无效时返回 None。"""
-    if tb is None or isinstance(tb, bool):
-        return None
-    num = getattr(tb, "numerator", None)
-    den = getattr(tb, "denominator", None)
-    if num is not None and den is not None:
-        if isinstance(num, bool) or isinstance(den, bool):
-            return None
-        try:
-            n_int = int(num)
-            d_int = int(den)
-            if n_int <= 0 or d_int <= 0:
-                return None
-            tb_ratio_f = float(n_int) / float(d_int)
-        except (OverflowError, TypeError, ValueError):
-            return None
-        if not math.isfinite(tb_ratio_f):
-            return None
-        return (True, n_int, d_int, tb_ratio_f)
-    try:
-        tb_float = float(tb)
-    except (OverflowError, TypeError, ValueError):
-        return None
-    if not math.isfinite(tb_float) or tb_float <= 0.0:
-        return None
-    return (False, 1, 1, tb_float)
-
-
 def build_valid_segments_for_export(
     total_frames: int,
     states: np.ndarray,
@@ -313,7 +285,12 @@ def build_valid_segments_for_export(
             merged.append(seg)
         else:
             last_seg = merged[-1]
-            if last_seg["label"] == seg["label"] and "pause" not in seg["label"]:
+            is_contiguous = bool(
+                last_seg["ranges"]
+                and seg["ranges"]
+                and int(last_seg["ranges"][-1][1]) + 1 == int(seg["ranges"][0][0])
+            )
+            if last_seg["label"] == seg["label"] and "pause" not in seg["label"] and is_contiguous:
                 last_seg["ranges"].extend(seg["ranges"])
             else:
                 merged.append(seg)
