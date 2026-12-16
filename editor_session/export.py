@@ -36,6 +36,15 @@ _ORIG_FORMAT_EXPORT_REPORT = format_export_report
 _ORIG_FORMAT_SEGMENT_EXPORT_REPORT = format_segment_export_report
 
 
+def _check_analysis_coverage(analyzed_frames: int | None, source_frames: int) -> None:
+    # 战斗范围外也有帧状态。手动裁尾只改变保留区间，不改变分析覆盖的源帧数。
+    if analyzed_frames is not None and analyzed_frames < source_frames:
+        raise ValueError(
+            f"分析结果仅覆盖 {analyzed_frames} 帧，原片实际有 {source_frames} 帧。"
+            "为避免丢失片尾，已停止导出。请检查解码设置并重新分析。"
+        )
+
+
 class _ExportMixin:
     """整段与分段导出调度混入。"""
 
@@ -147,6 +156,7 @@ class _ExportMixin:
                 scope_path = self.battle_scope_path
                 source_digest = self._analyzed_source_sha256 if scope_path else None
                 states_arr = self.states_array
+                analyzed_frames = len(states_arr) if states_arr is not None else None
                 pauses_snap, clips_snap = _resolve_hook("copy_edit_segments", copy_edit_segments, _ORIG_COPY_EDIT_SEGMENTS, "editor_session.segments")(
                     self.pause_segments, self.clip_segments
                 )
@@ -342,6 +352,7 @@ class _ExportMixin:
                             _keep_clock=cached_clock is None and os.path.splitext(out_path)[1].lower() == ".mp4",
                             heartbeat_cb=lambda: self.touch_task_progress("export"),
                         )
+                        _check_analysis_coverage(analyzed_frames, checked.frames)
                         if need_probe_unanalyzed and checked.frames != total_eff:
                             total_eff = checked.frames
                             to_del_eff = np.zeros(total_eff, dtype=bool)
@@ -478,6 +489,7 @@ class _ExportMixin:
                 scope_path = self.battle_scope_path
                 source_digest = self._analyzed_source_sha256 if scope_path else None
                 states_arr = self.states_array
+                analyzed_frames = len(states_arr) if states_arr is not None else None
                 pauses_snap, clips_snap = _resolve_hook("copy_edit_segments", copy_edit_segments, _ORIG_COPY_EDIT_SEGMENTS, "editor_session.segments")(
                     self.pause_segments, self.clip_segments
                 )
@@ -569,6 +581,7 @@ class _ExportMixin:
                 video, fps, source_digest, out_dir, segs, p, use_exact,
                 total_frames=total_frames, seg_export_gen=seg_export_gen,
                 probe_unanalyzed_total=need_probe_unanalyzed,
+                analyzed_frames=analyzed_frames,
             )
         finally:
             if not worker_launched:
@@ -588,6 +601,7 @@ class _ExportMixin:
         total_frames: int | None = None,
         seg_export_gen: int | None = None,
         probe_unanalyzed_total: bool = False,
+        analyzed_frames: int | None = None,
     ) -> bool:
         import analyzer
         import exporter
@@ -665,6 +679,7 @@ class _ExportMixin:
                 _keep_clock=shared_clock is None,
                 heartbeat_cb=lambda: self.touch_task_progress("segment_export"),
             )
+            _check_analysis_coverage(analyzed_frames, checked.frames)
             if probe_unanalyzed_total and checked.frames != total_frames_eff:
                 total_frames_eff = checked.frames
                 seg_label = segs[0]["label"] if segs else "normal"
