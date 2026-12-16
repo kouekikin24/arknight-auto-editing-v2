@@ -200,6 +200,8 @@ class _ShortcutsMixin:
         self._refresh_info_line()
 
     def _trigger_pause_cmd(self, action: str, frame_idx: int | None = None) -> None:
+        if self.session.is_task_active("analysis"):
+            return
         had_override = bool(self._status_override)
         self._clear_transient_status_override()
         if had_override and not self._status_override:

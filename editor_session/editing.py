@@ -66,6 +66,8 @@ class _EditingMixin:
         self._emit_undo_changed()
 
     def clear_undo_history(self) -> None:
+        if self.is_task_active("analysis"):
+            return
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._drag_start_snapshot = None
@@ -78,12 +80,14 @@ class _EditingMixin:
         return len(self._redo_stack)
 
     def can_undo(self) -> bool:
-        return bool(self._undo_stack)
+        return bool(self._undo_stack) and not self.is_task_active("analysis")
 
     def can_redo(self) -> bool:
-        return bool(self._redo_stack)
+        return bool(self._redo_stack) and not self.is_task_active("analysis")
 
     def undo(self) -> bool:
+        if self.is_task_active("analysis"):
+            return False
         self._preview_error_msg = None
         if not self._undo_stack:
             return False
@@ -95,6 +99,8 @@ class _EditingMixin:
         return True
 
     def redo(self) -> bool:
+        if self.is_task_active("analysis"):
+            return False
         self._preview_error_msg = None
         if not self._redo_stack:
             return False
@@ -123,7 +129,7 @@ class _EditingMixin:
 
     def toggle_pause_subblock_at_frame(self, frame_idx: int) -> bool:
         """切换指定帧所在暂停段（细粒度块或整段 all/keep）的删留状态（不处理普通 clip 段）。"""
-        if self.total_frames <= 0:
+        if self.total_frames <= 0 or self.is_task_active("analysis"):
             return False
         tf = max(0, min(int(frame_idx), self.total_frames - 1))
         for seg in self.pause_segments:
@@ -148,9 +154,13 @@ class _EditingMixin:
         return self.toggle_pause_subblock_at_frame(self.preview_cursor())
 
     def begin_clip_drag(self) -> None:
-        self._drag_start_snapshot = self._snapshot_edit_state()
+        with self._state_lock:
+            if not self.is_task_active("analysis"):
+                self._drag_start_snapshot = self._snapshot_edit_state()
 
     def move_clip_handle(self, seg_id: int, side: str, target_frame: int) -> bool:
+        if self.is_task_active("analysis"):
+            return False
         self._preview_error_msg = None
         for seg in self.clip_segments:
             if seg["id"] == seg_id:
@@ -163,6 +173,8 @@ class _EditingMixin:
         return False
 
     def commit_clip_drag(self) -> bool:
+        if self.is_task_active("analysis"):
+            return False
         snap = self._drag_start_snapshot
         self._drag_start_snapshot = None
         if snap is None:
@@ -176,6 +188,8 @@ class _EditingMixin:
         return changed
 
     def cancel_clip_drag(self) -> None:
+        if self.is_task_active("analysis"):
+            return
         snap = self._drag_start_snapshot
         self._drag_start_snapshot = None
         if snap is not None:
@@ -290,6 +304,8 @@ class _EditingMixin:
 
         if mode not in ("keep", "auto", "all"):
             raise ValueError(f"无效暂停模式: {mode!r}")
+        if self.is_task_active("analysis"):
+            return False
         self._preview_error_msg = None
         p = self._get_params(params)
         comp = p["compare"]
@@ -336,6 +352,8 @@ class _EditingMixin:
 
         if mode not in ("keep", "auto", "all"):
             raise ValueError(f"无效暂停模式: {mode!r}")
+        if self.is_task_active("analysis"):
+            return {"updated": 0, "skipped_manual": 0, "total": len(self.pause_segments)}
         self._preview_error_msg = None
         total = len(self.pause_segments)
         if total == 0:

@@ -296,6 +296,12 @@ class _MatchPauseTabMixin:
             b_lay.addWidget(b)
         lay.addWidget(b_card)
         lay.addStretch(1)
+        self._pause_edit_cards = (sel_card, b_card)
+
+    def set_pause_editing_enabled(self, enabled: bool) -> None:
+        # 锁定父控件，让选择变化仍能更新按钮状态，解锁时无需重建选区。
+        for card in self._pause_edit_cards:
+            card.setEnabled(enabled)
 
     def _update_single_buttons(
         self,
