@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from typing import Any
+import heapq
 import time
 
 import cv2
@@ -228,6 +229,15 @@ def build_valid_segments_for_export(
         clip_segments, speedup_1x=False, speedup_02=False, speedup_02_factor=1,
     )
     valid = ~to_del
+    if merge_pause:
+        # 分析生成的暂停段已按起点排序且互不重叠；只为乱序输入另建索引。
+        pause_order: range | list[int] = range(len(pause_segments))
+        if any(pause_segments[k - 1]["start"] > pause_segments[k]["start"]
+               for k in range(1, len(pause_segments))):
+            pause_order = sorted(pause_order, key=lambda k: pause_segments[k]["start"])
+        pause_cursor = 0
+        active: list[tuple[int, int]] = []
+
     segs: list[dict[str, Any]] = []
     i = 0
     while i < total_frames:
@@ -238,12 +248,20 @@ def build_valid_segments_for_export(
         is_pause = cur_state == FRAME_TYPE_PAUSE
         speed_label = _resolve_hook("_speed_label", _speed_label, _ORIG__SPEED_LABEL)(cur_state)
         if is_pause and merge_pause:
-            p_end = None
-            for pseg in pause_segments:
-                if pseg["start"] <= i <= pseg["end"]:
-                    p_end = min(int(pseg["end"]), total_frames - 1)
+            # i 只前进，每段至多进出堆一次。重叠时仍以原列表中首个命中项为准。
+            while pause_cursor < len(pause_order):
+                idx = pause_order[pause_cursor]
+                pseg = pause_segments[idx]
+                if pseg["start"] > i:
                     break
-            if p_end is None:
+                if pseg["end"] >= i:
+                    heapq.heappush(active, (idx, int(pseg["end"])))
+                pause_cursor += 1
+            while active and active[0][1] < i:
+                heapq.heappop(active)
+            if active:
+                p_end = min(active[0][1], total_frames - 1)
+            else:
                 # 防御兜底：未落入 pause_segments 的孤立暂停帧仅覆盖连续有效暂停区间，
                 # 严禁退回 total_frames - 1 吞掉后续非暂停有效帧。
                 k = i
