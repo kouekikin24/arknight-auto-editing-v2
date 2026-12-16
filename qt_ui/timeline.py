@@ -1570,6 +1570,12 @@ class TimelineCanvas(QWidget):
             prefer = set()
         for _, htype, hid in sorted(self._pending_candidates):
             if htype in prefer:
+                # 保留区间已收空时，同一段的两个手柄重合。向外拉开而非平移空区间。
+                if any(
+                    int(seg["id"]) == hid and int(seg["keep_in"]) == int(seg["keep_out"]) + 1
+                    for seg in self.clip_segments
+                ):
+                    return ("clip_in" if dx < 0 else "clip_out", hid)
                 return (htype, hid)
         best = sorted(self._pending_candidates)[0]
         return (best[1], best[2])
