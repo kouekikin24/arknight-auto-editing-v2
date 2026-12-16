@@ -201,6 +201,7 @@ class TimelineCanvas(QWidget):
         self._redraw_seq: int = 0
 
         self.active_handle: tuple[Any, ...] | None = None
+        self._clip_editing_enabled = True
         self._clip_drag_notified: bool = False
         self._pending_candidates: list[tuple[float, str, int]] = []
         self._mousedown_x: int = 0
@@ -611,6 +612,11 @@ class TimelineCanvas(QWidget):
         self.mark_dirty()
         self._ensure_static_pixmap()
         self.update()
+
+    def set_clip_editing_enabled(self, enabled: bool) -> None:
+        self._clip_editing_enabled = enabled
+        if not enabled and (self._pending_candidates or self._clip_drag_notified):
+            self.cancel_active_drag()
 
     def cancel_active_drag(self) -> None:
         """中止进行中的手柄/平移拖拽并清理临时状态后重绘。"""
@@ -1685,7 +1691,7 @@ class TimelineCanvas(QWidget):
             return
         w = max(1, self.width())
         tf = max(0, min(self._x2f(ex, w), self.total_frames - 1))
-        cands = self._collect_candidates(ex, ey, w)
+        cands = self._collect_candidates(ex, ey, w) if self._clip_editing_enabled else []
         px = self._f2x(self.current_frame_idx, w)
         red_hit = abs(ex - px) < 8.0
 

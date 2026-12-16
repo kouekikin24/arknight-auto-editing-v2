@@ -218,7 +218,9 @@ class _AnalysisMixin:
         if not self._source_ready_for_task():
             return False
         with self._state_lock:
-            if (self._closing or self._analysis_cancel is not None
+            # 不接管未松开的手柄，保留这次拖拽的提交/撤销机会。
+            if (self._closing or self._drag_start_snapshot is not None
+                    or self._analysis_cancel is not None
                     or self._scope_analysis_cancel is not None
                     or self._export_running or self._seg_running or not self.video_path):
                 return False

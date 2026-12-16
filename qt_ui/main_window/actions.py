@@ -506,7 +506,9 @@ class _ActionsMixin:
         if params is None:
             return
         if not self.session.start_analysis(params):
-            if self.session.is_task_active("export") or self.session.is_task_active("segment_export"):
+            if self.session._drag_start_snapshot is not None:
+                self._status_override = "请先松开时间轴手柄，再开始分析"
+            elif self.session.is_task_active("export") or self.session.is_task_active("segment_export"):
                 self._status_override = "正在导出视频中，请先等待或取消后再开始分析"
             elif self.session.has_active_tasks():
                 self._status_override = "当前有其他任务正在运行，请先等待或取消后再开始分析"
@@ -528,6 +530,8 @@ class _ActionsMixin:
         self.session.export_segments(params, confirm_cb=self._confirm_session_action)
 
     def _on_single_pause(self, seg_id: int, mode: str) -> None:
+        if self.session.is_task_active("analysis"):
+            return
         had_override = bool(self._status_override)
         self._clear_transient_status_override()
         if had_override and not self._status_override:
@@ -557,7 +561,7 @@ class _ActionsMixin:
         return None
 
     def _on_apply_pause(self, mode: str) -> None:
-        if not self._validate_before_action():
+        if self.session.is_task_active("analysis") or not self._validate_before_action():
             return
         params = self.settings.get_params()
         manual_cnt = self.session.count_manual_edits(include_clips=False)

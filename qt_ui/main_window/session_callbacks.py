@@ -17,6 +17,9 @@ from qt_ui.theme import repolish, vector_icon
 from .helpers import _resolve_hook
 
 
+_ANALYSIS_STATUS = "正在执行自动模板分析，可继续预览，暂时不能编辑片段或撤销、重做。"
+
+
 class _SessionCallbacksMixin:
     def _connect_session(self) -> None:
         b = self._bridge
@@ -395,6 +398,9 @@ class _SessionCallbacksMixin:
         self.lbl_perf_hint.setText(self.session.perf_text())
 
     def _set_analyze_button_running(self, running: bool, pct: int = 0) -> None:
+        self.timeline.canvas.set_clip_editing_enabled(not running)
+        self.settings.set_pause_editing_enabled(not running)
+        self.undo_redo_group.setEnabled(not running)
         if running:
             self.btn_analyze.setProperty("role", "danger")
             self.btn_analyze.setText(f"取消分析 ({max(0, min(100, int(pct)))}%)")
@@ -407,7 +413,7 @@ class _SessionCallbacksMixin:
         if self._cleaned_up:
             return
         self._last_analysis_pct = 0
-        self._status_override = "正在执行自动模板分析…"
+        self._status_override = _ANALYSIS_STATUS
         self._set_analyze_button_running(True, 0)
         self._refresh_info_line()
         self._start_stall_monitor()
@@ -419,7 +425,7 @@ class _SessionCallbacksMixin:
             self._last_analysis_pct = max(0, min(100, int(pct)))
             self._set_analyze_button_running(True, self._last_analysis_pct)
             if self._status_override.startswith("分析已 "):
-                self._status_override = "正在执行自动模板分析…"
+                self._status_override = _ANALYSIS_STATUS
                 self._refresh_info_line()
 
     def _suppress_task_modal(self) -> bool:
@@ -600,7 +606,7 @@ class _SessionCallbacksMixin:
                 if self._status_override.startswith(stall_prefix) or "已停滞" in self.btn_analyze.text():
                     self._set_analyze_button_running(True, self._last_analysis_pct)
                     if self._status_override.startswith(stall_prefix):
-                        self._status_override = "正在执行自动模板分析…"
+                        self._status_override = _ANALYSIS_STATUS
                     self._refresh_info_line()
             elif self._status_override.startswith(stall_prefix):
                 self._status_override = ""
