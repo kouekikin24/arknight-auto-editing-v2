@@ -11,7 +11,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QMessageBox
 
 import app_core
-from editor_session import fmt_time
+from editor_session import fmt_time, jitter_effective_state
 from qt_ui.theme import repolish, vector_icon
 
 from .helpers import _resolve_hook
@@ -36,6 +36,8 @@ class _SessionCallbacksMixin:
         b.undo_changed.connect(self._on_undo_changed)
         b.pause_selected.connect(self._on_pause_selected)
         b.pause_counts.connect(self._on_pause_counts)
+        b.jitter_selected.connect(self._on_jitter_selected)
+        b.jitter_counts.connect(self._on_jitter_counts)
         b.perf_updated.connect(self._on_perf_updated)
         b.analysis_started.connect(self._on_analysis_started)
         b.analysis_progress.connect(self._on_analysis_progress)
@@ -150,7 +152,9 @@ class _SessionCallbacksMixin:
             None,
         )
         self.timeline.set_preview_pts_index(self.session.preview_pts_index())
-        self.timeline.set_segments([], [], [])
+        self.timeline.set_segments([], [], [], jitter_segments=[], selected_jitter_id=None)
+        self.settings.set_selected_jitter(None, "")
+        self.settings.update_jitter_counts([])
         self._last_analysis_pct = 0
         self._set_analyze_button_running(False)
         self._stop_stall_monitor_if_idle()
@@ -221,19 +225,29 @@ class _SessionCallbacksMixin:
                 None,
             )
             if seg is not None:
-                self._on_pause_selected(seg["id"], str(seg.get("mode", "auto")))
+                self._sync_selected_pause_ui(seg["id"], str(seg.get("mode", "auto")))
+        if self.session.selected_jitter_id is not None:
+            jseg = next(
+                (s for s in self.session.jitter_segments if s["id"] == self.session.selected_jitter_id),
+                None,
+            )
+            if jseg is not None:
+                eff_j, _, _ = jitter_effective_state(jseg, self.session.clip_segments)
+                self._sync_selected_jitter_ui(jseg["id"], eff_j)
 
     def _on_bitrate_probed(self, kbps: Any) -> None:
         if self._cleaned_up:
             return
         self.settings.update_source_bitrate(kbps)
 
+    _analysis_label = "正在执行自动模板分析…"
+
     def _is_active_task_status_override(self) -> bool:
         ov = self._status_override
         if not ov:
             return False
         if self.session.is_task_active("analysis") and (
-            ov.startswith("正在执行自动模板分析") or ov.startswith("分析已 ")
+            ov == self._analysis_label or ov.startswith("分析已 ")
         ):
             return True
         if self.session.is_task_active("export") and (
@@ -320,7 +334,26 @@ class _SessionCallbacksMixin:
             self.session.pause_segments,
             self.session.speed_segments,
             self.session.clip_segments,
+            jitter_segments=self.session.jitter_segments,
+            selected_jitter_id=self.session.selected_jitter_id,
         )
+        self.settings.update_pause_counts(self.session.pause_segments)
+        self.settings.update_jitter_counts(
+            self.session.jitter_segments,
+            clip_segments=self.session.clip_segments,
+        )
+        if self.session.selected_jitter_id is not None:
+            jseg = next(
+                (s for s in self.session.jitter_segments if s["id"] == self.session.selected_jitter_id),
+                None,
+            )
+            if jseg is not None:
+                eff_j, _, _ = jitter_effective_state(jseg, self.session.clip_segments)
+                self._sync_selected_jitter_ui(jseg["id"], eff_j)
+            else:
+                self.settings.set_selected_jitter(None, "")
+        else:
+            self.settings.set_selected_jitter(None, "")
         cursor = self.session.preview_cursor()
         self._last_osd_ctx_frame = None
         self.timeline.set_current_frame(cursor)
@@ -339,9 +372,7 @@ class _SessionCallbacksMixin:
         self.btn_redo.setEnabled(redo_cnt > 0)
         self.btn_redo.setText(f"重做({redo_cnt})" if redo_cnt > 0 else "重做")
 
-    def _on_pause_selected(self, seg_id: Any, mode_str: str) -> None:
-        if self._cleaned_up:
-            return
+    def _sync_selected_pause_ui(self, seg_id: Any, mode_str: str) -> None:
         ord_idx = self.session.pause_index_of(seg_id)
         seg = next((s for s in self.session.pause_segments if s["id"] == seg_id), None) if seg_id is not None else None
         start_s = self._frame_time_str(int(seg["start"])) if seg is not None else ""
@@ -349,12 +380,58 @@ class _SessionCallbacksMixin:
         self.settings.set_selected_pause(
             seg_id, mode_str, ord_idx=ord_idx, start_str=start_s, end_str=end_s
         )
+
+    def _on_pause_selected(self, seg_id: Any, mode_str: str) -> None:
+        if self._cleaned_up:
+            return
+        if seg_id is not None:
+            self._last_selected_kind = "pause"
+        self._sync_selected_pause_ui(seg_id, mode_str)
         self._sync_jump_box()
 
     def _on_pause_counts(self, pauses: Any) -> None:
         if self._cleaned_up:
             return
         self.settings.update_pause_counts(pauses if isinstance(pauses, list) else [])
+        self._sync_jump_box()
+
+    def _sync_selected_jitter_ui(self, seg_id: Any, mode_str: str) -> None:
+        ord_idx = self.session.jitter_index_of(seg_id)
+        seg = next((s for s in self.session.jitter_segments if s["id"] == seg_id), None) if seg_id is not None else None
+        start_s = self._frame_time_str(int(seg["start"])) if seg is not None else ""
+        frames = int(seg.get("frames", 0)) if seg is not None else 0
+        review = bool(seg.get("note") or seg.get("review")) if seg is not None else False
+        eff_mode = mode_str
+        cut_frames: int | None = None
+        if seg is not None:
+            eff_mode, cut_frames, _ = jitter_effective_state(seg, self.session.clip_segments)
+        self.settings.set_selected_jitter(
+            seg_id,
+            eff_mode,
+            ord_idx=ord_idx,
+            start_str=start_s,
+            frames=frames,
+            review=review,
+            cut_frames=cut_frames,
+        )
+        if self.timeline.canvas.selected_jitter_id != seg_id:
+            self.timeline.set_selected_jitter(seg_id)
+
+    def _on_jitter_selected(self, seg_id: Any, mode_str: str) -> None:
+        if self._cleaned_up:
+            return
+        if seg_id is not None:
+            self._last_selected_kind = "jitter"
+        self._sync_selected_jitter_ui(seg_id, mode_str)
+        self._sync_jump_box()
+
+    def _on_jitter_counts(self, jitters: Any) -> None:
+        if self._cleaned_up:
+            return
+        self.settings.update_jitter_counts(
+            jitters if isinstance(jitters, list) else [],
+            clip_segments=self.session.clip_segments,
+        )
         self._sync_jump_box()
 
     def _on_perf_updated(self, _stats: Any) -> None:
@@ -365,6 +442,11 @@ class _SessionCallbacksMixin:
     def _refresh_status_lines(self) -> None:
         params = self.settings.get_params()
         self._cached_params = dict(params)
+        canvas = self.timeline.canvas
+        cut_02 = params.get("cut_02", False)
+        if canvas.cut_02 != cut_02:
+            canvas.cut_02 = cut_02
+            canvas.redraw()
         summary = self.session.compute_summary(params)
         sum_text = str(summary.get("text") or "未加载视频")
         reason = str(summary.get("non_16x9_fallback_reason") or "").strip()
@@ -407,7 +489,12 @@ class _SessionCallbacksMixin:
         if self._cleaned_up:
             return
         self._last_analysis_pct = 0
-        self._status_override = "正在执行自动模板分析…"
+        self._analysis_label = (
+            "正在同步分析模板与回正…"
+            if self.settings.mark_jitter_chk.isChecked()
+            else "正在执行自动模板分析…"
+        )
+        self._status_override = self._analysis_label
         self._set_analyze_button_running(True, 0)
         self._refresh_info_line()
         self._start_stall_monitor()
@@ -419,7 +506,7 @@ class _SessionCallbacksMixin:
             self._last_analysis_pct = max(0, min(100, int(pct)))
             self._set_analyze_button_running(True, self._last_analysis_pct)
             if self._status_override.startswith("分析已 "):
-                self._status_override = "正在执行自动模板分析…"
+                self._status_override = self._analysis_label
                 self._refresh_info_line()
 
     def _suppress_task_modal(self) -> bool:
@@ -600,7 +687,7 @@ class _SessionCallbacksMixin:
                 if self._status_override.startswith(stall_prefix) or "已停滞" in self.btn_analyze.text():
                     self._set_analyze_button_running(True, self._last_analysis_pct)
                     if self._status_override.startswith(stall_prefix):
-                        self._status_override = "正在执行自动模板分析…"
+                        self._status_override = self._analysis_label
                     self._refresh_info_line()
             elif self._status_override.startswith(stall_prefix):
                 self._status_override = ""

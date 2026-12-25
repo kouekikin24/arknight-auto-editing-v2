@@ -78,7 +78,6 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         self._saved_sash_w: int = ui_prefs._sanitize_sash_width(prefs.get("sash_right_width"))
         self._theme_code: str = helpers._normalize_theme_code(prefs.get("theme"))
         self._initial_sash_applied = False
-        self._initial_pause_aligned = False
         self._cached_params: dict[str, Any] | None = None
         self._cleaned_up = False
         self._closing = False
@@ -89,8 +88,8 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         self._palette: dict[str, str] = dict(DARK_PALETTE)
         self._status_override: str = ""
         self._last_analysis_pct: int = 0
+        self._last_selected_kind: str = "pause"
         self._solo_mod_pending: str | None = None
-        self._syncing_align: bool = False
         self._theme_reveal_overlay: ThemeRevealOverlay | None = None
         self._last_wheel_avail: tuple[str, ...] | None = None
         self._last_normal_pos: QPoint | None = None
@@ -162,11 +161,6 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         self._stall_timer = QTimer(self)
         self._stall_timer.setInterval(1000)
         self._stall_timer.timeout.connect(self._on_stall_tick)
-
-        self._align_timer = QTimer(self)
-        self._align_timer.setSingleShot(True)
-        self._align_timer.setInterval(0)
-        self._align_timer.timeout.connect(self._sync_pause_center_align)
 
         self._bridge = _SessionBridge(self)
         self.session = EditorSession(
@@ -243,6 +237,17 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
                 if event.key() == Qt.Key.Key_Escape:
                     ord_idx = self.session.pause_index_of(self.session.selected_pause_id)
                     self.inp_pause_jump.setText(str(ord_idx) if ord_idx is not None else "")
+                    self.video_canvas.setFocus()
+                    return True
+                return False
+        if obj is getattr(self, "inp_jitter_jump", None):
+            if etype == QEvent.Type.FocusIn:
+                QTimer.singleShot(0, self.inp_jitter_jump, self.inp_jitter_jump.selectAll)
+                return False
+            if etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Escape:
+                    ord_idx = self.session.jitter_index_of(self.session.selected_jitter_id)
+                    self.inp_jitter_jump.setText(str(ord_idx) if ord_idx is not None else "")
                     self.video_canvas.setFocus()
                     return True
                 return False
@@ -337,8 +342,7 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
                 self._stop_key_hold(flush_seek=False)
             if any(c in _WRITE_CMD_IDS for c in cmds):
                 self._cancel_timeline_drag_if_active()
-            for cid in cmds:
-                self.registry.execute(cid)
+            self._dispatch_shortcut_cmds(cmds)
             event.accept()
             return True
 
@@ -367,8 +371,7 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
                         self._stop_key_hold(flush_seek=False)
                     if any(c in _WRITE_CMD_IDS for c in cids):
                         self._cancel_timeline_drag_if_active()
-                    for cid in cids:
-                        self.registry.execute(cid)
+                    self._dispatch_shortcut_cmds(cids)
                     return True
             if self._hold_cmd_id is not None:
                 self._stop_key_hold(flush_seek=True)
@@ -459,8 +462,7 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             self._stop_key_hold(flush_seek=False)
         if any(c in _WRITE_CMD_IDS for c in cids):
             self._cancel_timeline_drag_if_active()
-        for cid in cids:
-            self.registry.execute(cid)
+        self._dispatch_shortcut_cmds(cids)
         return True
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
@@ -470,9 +472,6 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
             QTimer.singleShot(0, self, lambda: self._restore_sash())
         if not (self.isMaximized() or self.isFullScreen() or self.isMinimized()):
             self._last_normal_pos = self.pos()
-        if not self._initial_pause_aligned:
-            self._initial_pause_aligned = True
-            self._schedule_pause_align()
 
     def moveEvent(self, event: QMoveEvent) -> None:  # noqa: N802
         super().moveEvent(event)
@@ -491,7 +490,6 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         if not (self.isMaximized() or self.isFullScreen() or self.isMinimized()):
             self._last_normal_pos = self.pos()
         self._sync_top_bar_widths()
-        self._schedule_pause_align()
 
     @staticmethod
     def _extract_dropped_paths(event: QDropEvent | QDragEnterEvent) -> list[str]:
@@ -583,7 +581,6 @@ class MainWindow(QMainWindow, _LayoutMixin, _ShortcutsMixin, _SessionCallbacksMi
         self._solo_mod_pending = None
         self._stop_key_hold(flush_seek=False)
         self._stall_timer.stop()
-        self._align_timer.stop()
         if hasattr(self, "_vol_hide_timer"):
             self._vol_hide_timer.stop()
         if hasattr(self, "_vol_popup"):

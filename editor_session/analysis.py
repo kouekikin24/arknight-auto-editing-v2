@@ -7,19 +7,39 @@ import threading
 
 import cv2
 
+from frame_types import FRAME_TYPE_0_2X
 from media_utils import protected_video_read
 from source_guard import SourceGuardError, protect_source
 from video_io import CMD_SET_TOTAL, CMD_SOURCE_TIMELINE
 import app_core
+import jitter
 
 from .models import _ScopeAnalysisCancelled, _UNSET, _default_params, _resolve_hook
-from .segments import build_clip_segments, video_size
+from .segments import (
+    build_clip_segments,
+    build_jitter_segments,
+    link_jitter_segments_to_clips,
+    video_size,
+)
 
 
 _ORIG__DEFAULT_PARAMS = _default_params
 _ORIG_BUILD_CLIP_SEGMENTS = build_clip_segments
+_ORIG_BUILD_JITTER_SEGMENTS = build_jitter_segments
 _ORIG_PROTECT_SOURCE = protect_source
 _ORIG_VIDEO_SIZE = video_size
+
+
+def _format_perf(st: dict[str, Any]) -> str:
+    stage = "模板与回正同步分析" if st.get("jitter_inline") else "端到端"
+    text = (
+        f"{stage} {st.get('ms_per_frame', 0):.3f} ms/帧 | "
+        f"匹配 {st.get('match_ms_per_frame', 0):.3f} ms/帧 | "
+        f"静止帧跳过 {st.get('skip_ratio', 0) * 100:.0f}%"
+    )
+    if st.get("jitter_inline"):
+        text += f" | 共 {st.get('seconds', 0):.1f} 秒"
+    return text
 
 
 class _AnalysisMixin:
@@ -86,11 +106,7 @@ class _AnalysisMixin:
             return "性能：尚未分析"
         dec = pipeline.decode_backend_label(st.get("decode_backend", "?"))
         mb = matcher.backend_label(st.get("match_backend", "?"))
-        skip = st.get("skip_ratio", 0.0) * 100
-        return (
-            f"性能：{dec} + {mb} | 端到端 {st.get('ms_per_frame', 0):.3f} ms/帧 | "
-            f"匹配 {st.get('match_ms_per_frame', 0):.3f} ms/帧 | 静止帧跳过 {skip:.0f}%"
-        )
+        return f"性能：{dec} + {mb} | {_format_perf(st)}"
 
     def _discard_scope_analysis(self) -> None:
         with self._state_lock:
@@ -248,8 +264,11 @@ class _AnalysisMixin:
                 self.states_array = self.diffs_array = None
                 self.pause_segments = []
                 self.speed_segments = []
+                self.jitter_report = None
+                self.jitter_segments = []
                 self.clip_segments = []
                 self.selected_pause_id = None
+                self.selected_jitter_id = None
                 self._skip_segs_cache = None
                 self._last_stats = {}
                 was_playing = self.is_playing
@@ -297,7 +316,9 @@ class _AnalysisMixin:
             _release_cancel()
             self._restore_base_track(video_gen, analysis_gen)
             err_msg = f"分析失败：\n{exc}"
-            if not scope_path and not isinstance(exc, SourceGuardError):
+            if "截断或损坏" in str(exc):
+                err_msg += "\n\n请检查原录像文件是否完整，再重新加载分析。"
+            elif not scope_path and not isinstance(exc, SourceGuardError):
                 err_msg += "\n\n可改回「OpenCV（兼容回退）」+「cv2 直算」后重试。"
             app_core.error(err_msg, "preview")
             with self._state_lock:
@@ -342,6 +363,8 @@ class _AnalysisMixin:
                             last_pct = pct
                             if is_current():
                                 _emit_current("on_analysis_progress", pct)
+
+                    mark_jitter = p.get("mark_jitter") is True
 
                     def prog_decode(r: float) -> None:
                         report_progress(r * 0.92)
@@ -398,19 +421,34 @@ class _AnalysisMixin:
                                     self._store_exact_clock(clock_cache_key, built)
 
                             analyze_extra["on_video_clock"] = _on_video_clock
-                        states, diffs, context = analyzer.analyze_video_with_context(
-                            source, configs, p["thresholds"],
-                            res, p["batch"], p["threads"], prog_decode,
-                            decode_backend=resolved_decode,
-                            ffmpeg_path=ffmpeg_path,
-                            match_backend=resolved_match,
-                            skip_identical=p.get("skip_identical", True),
-                            on_stats=_on_stats,
-                            confirmed_battle_ranges=ranges,
-                            on_source_timeline=receive_timeline if scope_path else None,
-                            cancel_event=cancel,
-                            **analyze_extra,
-                        )
+                        stream = None
+                        jitter_fallback_note = ""
+                        if mark_jitter:
+                            size = pipeline._probe_video_wh(source)
+                            if not size:
+                                raise RuntimeError("无法获取原片尺寸，请关闭回正标记后重试")
+                            jitter_fallback_note = jitter.r11_fallback_reason(size, resolved_decode)
+                            if jitter_fallback_note:
+                                app_core.info(jitter_fallback_note, "jitter")
+                            stream = jitter.analysis_stream(size, ranges, cancel, backend=resolved_decode)
+                            analyze_extra["detail_observer"] = stream
+                        try:
+                            states, diffs, context = analyzer.analyze_video_with_context(
+                                source, configs, p["thresholds"],
+                                res, p["batch"], p["threads"], prog_decode,
+                                decode_backend=resolved_decode,
+                                ffmpeg_path=ffmpeg_path,
+                                match_backend=resolved_match,
+                                skip_identical=p.get("skip_identical", True),
+                                on_stats=_on_stats,
+                                confirmed_battle_ranges=ranges,
+                                on_source_timeline=receive_timeline if scope_path else None,
+                                cancel_event=cancel,
+                                **analyze_extra,
+                            )
+                        finally:
+                            if stream is not None:
+                                stream.close()
                         check_cancelled()
                         pauses, speeds = analyzer.build_segments(
                             states, diffs, source, res, p["compare"], fps, prog_seg,
@@ -429,6 +467,7 @@ class _AnalysisMixin:
                         source_timeline is None or len(source_timeline.pts) != len(states)
                     ):
                         raise ValueError("分析结果缺少完整的源帧时间戳")
+                    jitter_report = jitter.analysis_report(stream) if stream is not None else None
                     if is_current():
                         def _commit() -> None:
                             committed = False
@@ -449,6 +488,8 @@ class _AnalysisMixin:
                                     cancel_token=cancel,
                                     on_state_committed=_mark_committed,
                                     scope_ranges=ranges,
+                                    jitter_report=jitter_report,
+                                    jitter_fallback_note=jitter_fallback_note,
                                 )
                             except Exception as exc:
                                 if not committed and is_current():
@@ -487,6 +528,8 @@ class _AnalysisMixin:
                     self._send_play(cur_cursor)
                 self._emit("on_pause_selected", None, "")
                 self._emit("on_pause_counts", [])
+                self._emit("on_jitter_selected", None, "")
+                self._emit("on_jitter_counts", [])
                 self._emit("on_perf_updated", {})
                 self._emit("on_timeline_changed")
             self._emit("on_analysis_started")
@@ -516,6 +559,8 @@ class _AnalysisMixin:
         cancel_token: threading.Event | None = None,
         on_state_committed: Callable[[], None] | None = None,
         scope_ranges: Iterable[tuple[int, int]] | None = None,
+        jitter_report: jitter.ScanReport | None = None,
+        jitter_fallback_note: str = "",
     ) -> None:
         import matcher
         import pipeline
@@ -528,6 +573,8 @@ class _AnalysisMixin:
         for seg in pauses:
             seg.setdefault("edit_source", "auto")
         clips = _resolve_hook("build_clip_segments", build_clip_segments, _ORIG_BUILD_CLIP_SEGMENTS, "editor_session.segments")(pauses, new_total) if new_total > 0 else []
+        jitters = _resolve_hook("build_jitter_segments", build_jitter_segments, _ORIG_BUILD_JITTER_SEGMENTS, "editor_session.segments")(jitter_report, new_total) if new_total > 0 else []
+        link_jitter_segments_to_clips(jitters, clips)
         boundary_note = (
             "边界: 第一遍上下文（已跳过二次扫片）" if used_ctx else "边界: 回退二次扫片或无暂停"
         )
@@ -545,13 +592,7 @@ class _AnalysisMixin:
             scope_note = "标准 16:9 单趟因果状态机自动判定。\n"
         else:
             scope_note = ""
-        perf = ""
-        if st:
-            perf = (
-                f"\n实测：端到端 {st.get('ms_per_frame', 0):.3f} ms/帧 | "
-                f"匹配 {st.get('match_ms_per_frame', 0):.3f} ms/帧 | "
-                f"静止帧跳过 {st.get('skip_ratio', 0) * 100:.0f}%"
-            )
+        perf = f"\n实测：{_format_perf(st)}" if st else ""
         summary_msg = (
             f"解码后端: {actual_decode}\n"
             f"匹配后端: {actual_match}\n"
@@ -559,6 +600,15 @@ class _AnalysisMixin:
             f"识别到 {len(pauses)} 处暂停，{len(speeds)} 个变速区间。"
         )
         pauses_snap = list(pauses)
+        jitters_snap = list(jitters)
+        slow = [s for s in speeds if s.get("type") == FRAME_TYPE_0_2X]
+        if slow:
+            slow_count = sum(s["end"] - s["start"] + 1 for s in slow)
+            summary_msg += f"\n其中 0.2× 共 {len(slow)} 处，{slow_count} 帧。"
+        if jitter_report is not None:
+            summary_msg += "\n" + jitter_report.summary()
+        if jitter_fallback_note:
+            summary_msg += f"\n回正提示：{jitter_fallback_note}"
 
         with self._state_lock:
             if self._closing or (commit_guard is not None and not commit_guard()):
@@ -582,9 +632,12 @@ class _AnalysisMixin:
             self.diffs_array = diffs
             self.pause_segments = pauses
             self.speed_segments = speeds
+            self.jitter_report = jitter_report
+            self.jitter_segments = jitters
             self.clip_segments = clips
             self._skip_segs_cache = None
             self.selected_pause_id = None
+            self.selected_jitter_id = None
             self._undo_stack.clear()
             self._redo_stack.clear()
             self._drag_start_snapshot = None
@@ -616,6 +669,8 @@ class _AnalysisMixin:
                 self.seek(cur_idx)
         self._emit("on_pause_selected", None, "")
         self._emit("on_pause_counts", pauses_snap)
+        self._emit("on_jitter_selected", None, "")
+        self._emit("on_jitter_counts", jitters_snap)
         self._emit("on_perf_updated", st)
         self._emit("on_timeline_changed")
         self._emit("on_analysis_finished", summary_msg, {

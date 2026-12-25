@@ -10,6 +10,7 @@ import time
 
 from video_io import PreviewPtsIndex, VideoFileKey, VideoIOThread
 import app_core
+from jitter import ScanReport
 
 from .models import MAX_UNDO_STEPS, SessionCallbacks, _default_params, _resolve_hook
 from .analysis import _AnalysisMixin
@@ -53,9 +54,12 @@ class EditorSession(_PlaybackMixin, _TimelineMixin, _EditingMixin, _AnalysisMixi
         self.pause_segments: list[dict[str, Any]] = []
         self.speed_segments: list[dict[str, Any]] = []
         self.clip_segments: list[dict[str, Any]] = []
+        self.jitter_report: ScanReport | None = None
+        self.jitter_segments: list[dict[str, Any]] = []
         self.states_array = None
         self.diffs_array = None
         self.selected_pause_id: int | None = None
+        self.selected_jitter_id: int | None = None
 
         self.is_playing: bool = False
         self.skip_trimmed: bool = True
@@ -78,6 +82,7 @@ class EditorSession(_PlaybackMixin, _TimelineMixin, _EditingMixin, _AnalysisMixi
         self._preview_request: int = 0
         self._checked_frame_request: int | None = None
         self._skip_segs_cache: list[tuple[int, int]] | None = None
+        self._skip_cut_02 = False
         self._pts_index_cache: tuple[VideoFileKey, PreviewPtsIndex] | None = None
         self._audio_info_cache: tuple[VideoFileKey, Any] | None = None
         self._exact_clock_cache: tuple[VideoFileKey, Any] | None = None

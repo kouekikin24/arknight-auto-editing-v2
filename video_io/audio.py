@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import ctypes
 from dataclasses import dataclass
@@ -35,6 +36,8 @@ AUDIO_FADE_MS = 8
 AUDIO_FADE_FRAMES = AUDIO_SAMPLE_RATE * AUDIO_FADE_MS // 1000
 AUDIO_RING_SLOTS = 5
 AUDIO_IDLE_CLOSE_SEC = 3.0
+AUDIO_FAST_SKIP_MIN_SEC = 0.20
+AUDIO_FAST_SKIP_MAX_SEC = 10.0
 _AUDIO_SEEK_PREROLL_SEC = 1.0
 
 WAVEFORM_SAMPLE_RATE = 4000
@@ -605,7 +608,10 @@ class _WinMMWaveOut:
                         if self._handle is not None and not self._closed:
                             self._schedule_idle_locked()
                 return False
-            time.sleep(0.004)
+            if stop_event is not None:
+                stop_event.wait(0.004)
+            else:
+                time.sleep(0.004)
 
     def _submit_locked(self, pcm_bytes: bytes) -> bool:
         for attempt in range(2):
@@ -681,7 +687,7 @@ def _preview_audio_args(target_sec: float, rate: int, video_end_sec: float | Non
 
 
 class _PcmStream:
-    """单路 FFmpeg 实时解码 48 kHz 立体声 s16le PCM 流（支持预热首缓冲与原子强杀）。"""
+    """单路 FFmpeg 实时解码 48 kHz 立体声 s16le PCM 流（支持预热首缓冲、同流精准快进与原子强杀）。"""
 
     def __init__(
         self,
@@ -701,25 +707,50 @@ class _PcmStream:
             float(origin_sec) if origin_sec is not None and isfinite(float(origin_sec)) else None
         )
         self._stop = threading.Event()
-        self._q: Queue[bytes | None] = Queue(maxsize=max(4, int(max_chunks)))
+        self._max_chunks = max(4, int(max_chunks))
+        self._q: Queue[bytes | None] = Queue(maxsize=self._max_chunks)
+        self._buf_cond = threading.Condition()
+        self._buf: deque[tuple[int, int, bytes]] = deque()
+        self._produced_frame: int = 0
+        self._delivered_frame: int = 0
+        self._skip_target_frame: int = 0
+        self._skip_gen: int = 0
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._eof = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name="audio-pcm-read")
         self._reader.start()
 
-    def _put_chunk(self, item: bytes | None) -> bool:
-        while not self._stop.is_set():
-            try:
-                self._q.put(item, timeout=0.04)
-                return True
-            except Full:
-                continue
+    def _put_chunk(self, chunk: bytes) -> bool:
+        n_frames = len(chunk) // AUDIO_FRAME_BYTES
+        if n_frames <= 0:
+            return not self._stop.is_set()
+        with self._buf_cond:
+            while not self._stop.is_set():
+                prod = self._produced_frame
+                skip_to = self._skip_target_frame
+                if prod + n_frames <= skip_to:
+                    self._produced_frame = prod + n_frames
+                    return True
+                if prod < skip_to:
+                    cut = (skip_to - prod) * AUDIO_FRAME_BYTES
+                    chunk = chunk[cut:]
+                    self._produced_frame = skip_to
+                    prod = skip_to
+                    n_frames = len(chunk) // AUDIO_FRAME_BYTES
+                if len(self._buf) < self._max_chunks:
+                    self._buf.append((self._skip_gen, prod, chunk))
+                    self._produced_frame = prod + n_frames
+                    self._buf_cond.notify_all()
+                    return True
+                self._buf_cond.wait(timeout=0.04)
         return False
 
     def _read_loop(self) -> None:
         if self._stop.is_set() or self._tracker.closed:
-            self._eof = True
+            with self._buf_cond:
+                self._eof = True
+                self._buf_cond.notify_all()
             return
         proc = None
         try:
@@ -770,6 +801,27 @@ class _PcmStream:
                 return
             buf = bytearray()
             while not self._stop.is_set():
+                with self._buf_cond:
+                    skip_to = self._skip_target_frame
+                    skip_delta = skip_to - self._produced_frame
+                if skip_delta > 0:
+                    need_bytes = skip_delta * AUDIO_FRAME_BYTES
+                    if buf:
+                        take = min(len(buf), need_bytes)
+                        del buf[:take]
+                        need_bytes -= take
+                    eof_hit = False
+                    while need_bytes > 0 and not self._stop.is_set():
+                        part = stdout.read(min(65536, need_bytes))
+                        if not part:
+                            eof_hit = True
+                            break
+                        need_bytes -= len(part)
+                    if eof_hit or self._stop.is_set():
+                        break
+                    with self._buf_cond:
+                        self._produced_frame = skip_to
+                    continue
                 part = stdout.read(AUDIO_CHUNK_BYTES - len(buf))
                 if not part:
                     break
@@ -787,9 +839,9 @@ class _PcmStream:
             if not self._stop.is_set():
                 app_core.warn(f"预览音频解码中断（静默降级）: {exc}", "audio")
         finally:
-            self._eof = True
-            with contextlib.suppress(Full):
-                self._q.put_nowait(None)
+            with self._buf_cond:
+                self._eof = True
+                self._buf_cond.notify_all()
             if proc is not None:
                 self._tracker.unregister(proc)
                 if proc.poll() is None:
@@ -803,10 +855,79 @@ class _PcmStream:
                     if self._proc is proc:
                         self._proc = None
 
+    def is_warming_up(self) -> bool:
+        return (not self._stop.is_set()) and (not self._eof) and self._reader.is_alive()
+
     def has_buffered(self) -> bool:
-        return not self._q.empty()
+        cond = getattr(self, "_buf_cond", None)
+        if cond is None:
+            return not self._q.empty()
+        with cond:
+            return bool(self._buf)
+
+    def fast_forward_to(self, target_frame: int, new_gen: int, max_skip_frames: int) -> bool:
+        """按绝对采样点精准前跳（零累计漂移）；若目标落后或超跨度上限返回 False。"""
+        cond = getattr(self, "_buf_cond", None)
+        if cond is None:
+            return False
+        target_f = int(target_frame)
+        with cond:
+            if self._stop.is_set() or target_f < self._delivered_frame:
+                return False
+            if (target_f - self._delivered_frame) > int(max_skip_frames):
+                return False
+            if self._eof and target_f >= self._produced_frame:
+                return False
+            while self._buf:
+                _g, sf, data = self._buf[0]
+                ef = sf + (len(data) // AUDIO_FRAME_BYTES)
+                if ef <= target_f:
+                    self._buf.popleft()
+                elif sf < target_f:
+                    self._buf.popleft()
+                    cut = (target_f - sf) * AUDIO_FRAME_BYTES
+                    self._buf.appendleft((new_gen, target_f, data[cut:]))
+                    break
+                else:
+                    break
+            if self._buf:
+                self._buf = deque((new_gen, sf, d) for (_g, sf, d) in self._buf)
+            if target_f > self._skip_target_frame:
+                self._skip_target_frame = target_f
+            self._delivered_frame = target_f
+            self._skip_gen = int(new_gen)
+            cond.notify_all()
+            return True
+
+    def read_chunk_with_gen(self, timeout: float = 0.05) -> tuple[int, bytes | None]:
+        cond = getattr(self, "_buf_cond", None)
+        if cond is None:
+            return 0, self.read_chunk(timeout=timeout)
+        if self._stop.is_set():
+            return self._skip_gen, None
+        deadline = time.perf_counter() + max(0.0, float(timeout))
+        with cond:
+            while True:
+                if self._stop.is_set():
+                    return self._skip_gen, None
+                if self._buf:
+                    g, sf, data = self._buf.popleft()
+                    ef = sf + (len(data) // AUDIO_FRAME_BYTES)
+                    if ef > self._delivered_frame:
+                        self._delivered_frame = ef
+                    cond.notify_all()
+                    return g, data
+                if self._eof:
+                    return self._skip_gen, None
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    return self._skip_gen, b""
+                cond.wait(timeout=rem)
 
     def read_chunk(self, timeout: float = 0.05) -> bytes | None:
+        if getattr(self, "_buf_cond", None) is not None:
+            _g, data = self.read_chunk_with_gen(timeout=timeout)
+            return data
         if self._stop.is_set():
             return None
         if self._eof:
@@ -825,8 +946,12 @@ class _PcmStream:
             return b""
 
     def signal_stop_nowait(self) -> None:
-        """非阻塞立即通知停止并终止子进程（不等待线程退出，供 UI 线程快速静音）。"""
+        """非阻塞立即通知停止并终止子进程（不等待线程退出，供 UI/播放线程快速静音）。"""
         self._stop.set()
+        cond = getattr(self, "_buf_cond", None)
+        if cond is not None:
+            with cond:
+                cond.notify_all()
         with self._proc_lock:
             proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -835,6 +960,11 @@ class _PcmStream:
 
     def close(self) -> None:
         self._stop.set()
+        cond = getattr(self, "_buf_cond", None)
+        if cond is not None:
+            with cond:
+                self._buf.clear()
+                cond.notify_all()
         with self._proc_lock:
             proc = self._proc
         if proc is not None:
@@ -901,11 +1031,21 @@ class PreviewAudioController:
         self._stream_wrote_any: bool = False
         self._first_written_ev: threading.Event | None = None
         self._write_fail_retry_after: float = 0.0
+        self._jump_gen: int = 0
+        self._jump_stop_ev: threading.Event | None = None
+        self._jump_hold: bool = False
+        self._jump_release_ev: threading.Event = threading.Event()
+        self._jump_release_ev.set()
+        self._fast_skip_hits: int = 0
 
         self._prewarm_stream: Any | None = None
         self._prewarm_key: tuple[int, float] | None = None
         self._prewarm_hits: int = 0
         self._pending_reap: list[tuple[Any, Any, Any]] = []
+        self._reap_cond = threading.Condition()
+        self._reap_queue: deque[tuple[Any, Any, Any]] = deque()
+        self._reap_stop: bool = False
+        self._reap_thread: threading.Thread | None = None
 
     @property
     def probe_info(self) -> AudioProbeInfo | None:
@@ -937,6 +1077,18 @@ class PreviewAudioController:
                 and not self._muted
                 and self._feeder is not None
                 and self._feeder.is_alive()
+            )
+
+    @property
+    def has_active_fast_skip_stream(self) -> bool:
+        with self._lock:
+            st = self._active_stream
+            return bool(
+                st is not None
+                and not self._muted
+                and self._feeder is not None
+                and self._feeder.is_alive()
+                and callable(getattr(st, "fast_forward_to", None))
             )
 
     @property
@@ -1036,6 +1188,116 @@ class PreviewAudioController:
             self._probe_thread = t
         t.start()
 
+    def _reaper_loop(self) -> None:
+        while True:
+            batch: list[tuple[Any, Any, Any]] = []
+            with self._reap_cond:
+                while not self._reap_queue and not self._reap_stop:
+                    self._reap_cond.wait(timeout=0.5)
+                while self._reap_queue:
+                    batch.append(self._reap_queue.popleft())
+                stopping = self._reap_stop and not self._reap_queue
+            if batch:
+                self._reap_detached(batch)
+            if stopping:
+                return
+
+    def _schedule_reap(self, items: list[tuple[Any, Any, Any]]) -> None:
+        async_items: list[tuple[Any, Any, Any]] = []
+        sync_items: list[tuple[Any, Any, Any]] = []
+        for s, pw, fdr in items:
+            if s is None and pw is None and fdr is None:
+                continue
+            has_nowait = False
+            for st in (s, pw):
+                sig = getattr(st, "signal_stop_nowait", None)
+                if callable(sig):
+                    sig()
+                    has_nowait = True
+            if has_nowait:
+                async_items.append((s, pw, fdr))
+            else:
+                sync_items.append((s, pw, fdr))
+        if sync_items:
+            self._reap_detached(sync_items)
+        if not async_items:
+            return
+        fallback_sync: list[tuple[Any, Any, Any]] = []
+        with self._reap_cond:
+            if self._reap_stop:
+                fallback_sync = async_items
+            else:
+                self._reap_queue.extend(async_items)
+                if self._reap_thread is None or not self._reap_thread.is_alive():
+                    t = threading.Thread(target=self._reaper_loop, daemon=True, name="audio-reaper")
+                    self._reap_thread = t
+                    t.start()
+                self._reap_cond.notify_all()
+        if fallback_sync:
+            self._reap_detached(fallback_sync)
+
+    def _try_fast_skip(self, media_sec: float, *, hold: bool = False) -> bool:
+        """在活跃 _PcmStream 内按绝对采样点前跳（零累计漂移、零子进程重建）。"""
+        seek_s = max(0.0, float(media_sec))
+        old_jump_ev = None
+        old_first_ev = None
+        with self._lock:
+            stream = self._active_stream
+            feeder = self._feeder
+            if (
+                self._tracker.closed
+                or self._muted
+                or not self._sink.available
+                or stream is None
+                or feeder is None
+                or not feeder.is_alive()
+                or not callable(getattr(stream, "fast_forward_to", None))
+            ):
+                return False
+            if self._jump_hold and abs(self._stream_start_sec - seek_s) <= 0.025:
+                if not hold:
+                    self._jump_hold = False
+                    self._jump_release_ev.set()
+                return True
+            delta_from_origin = seek_s - float(stream.start_sec)
+            if not isfinite(delta_from_origin) or delta_from_origin < 0.0:
+                return False
+            target_frame = int(round(delta_from_origin * AUDIO_SAMPLE_RATE))
+            max_skip_frames = int(round(AUDIO_FAST_SKIP_MAX_SEC * AUDIO_SAMPLE_RATE))
+            new_gen = self._jump_gen + 1
+            if not stream.fast_forward_to(target_frame, new_gen, max_skip_frames):
+                return False
+            epoch = self._stream_epoch
+            self._jump_gen = new_gen
+            old_jump_ev = self._jump_stop_ev
+            self._jump_stop_ev = threading.Event()
+            old_first_ev = self._first_written_ev
+            self._first_written_ev = threading.Event()
+            self._stream_start_sec = float(stream.start_sec) + float(target_frame) / float(AUDIO_SAMPLE_RATE)
+            self._stream_wrote_any = False
+            self._jump_hold = True
+            self._jump_release_ev.clear()
+            self._fast_skip_hits += 1
+        if old_jump_ev is not None:
+            old_jump_ev.set()
+        if old_first_ev is not None:
+            old_first_ev.set()
+        self._sink.reset(release_device=False)
+        if not hold:
+            with self._lock:
+                if (
+                    not self._tracker.closed
+                    and self._stream_epoch == epoch
+                    and self._jump_gen == new_gen
+                ):
+                    self._jump_hold = False
+                    self._jump_release_ev.set()
+        return True
+
+    def prepare_fast_skip(self, target_media_sec: float) -> bool:
+        """预读失手走慢跳前先静音并同流快进（挂起输出防漏音，落点后零延迟放声）。"""
+        return self._try_fast_skip(target_media_sec, hold=True)
+
     def _start_stream(
         self,
         media_sec: float,
@@ -1045,6 +1307,7 @@ class PreviewAudioController:
         seek_sec = max(0.0, float(media_sec))
         old_stream = None
         old_stop = None
+        old_jump_ev = None
         old_feeder = None
         old_first_ev = None
         stale_prewarm = None
@@ -1058,26 +1321,36 @@ class PreviewAudioController:
             pw_key = self._prewarm_key
             if pw_stream is not None and pw_key is not None:
                 matched_sec = abs(pw_key[1] - seek_sec) <= 0.045
-                if matched_sec and pw_stream.has_buffered():
+                pw_ready = bool(pw_stream.has_buffered())
+                pw_warming = (not pw_ready) and bool(
+                    getattr(pw_stream, "is_warming_up", lambda: False)()
+                )
+                if matched_sec and (pw_ready or pw_warming):
                     chosen_stream = pw_stream
                     self._prewarm_stream = None
                     self._prewarm_key = None
-                    self._prewarm_hits += 1
+                    if pw_ready:
+                        self._prewarm_hits += 1
                 else:
                     stale_prewarm = pw_stream
                     self._prewarm_stream = None
                     self._prewarm_key = None
             old_stream = self._active_stream
             old_stop = self._active_stop
+            old_jump_ev = self._jump_stop_ev
             old_feeder = self._feeder
             old_first_ev = self._first_written_ev
             self._active_stream = None
             self._active_stop = None
+            self._jump_stop_ev = None
             self._feeder = None
             self._first_written_ev = None
             self._write_fail_retry_after = 0.0
             self._stream_epoch += 1
             epoch = self._stream_epoch
+            self._jump_gen = 0
+            self._jump_hold = False
+            self._jump_release_ev.set()
             self._stream_start_sec = chosen_stream.start_sec if chosen_stream is not None else seek_sec
             self._stream_wrote_any = False
             ff = self._ffmpeg_bin
@@ -1087,21 +1360,20 @@ class PreviewAudioController:
 
         if old_stop is not None:
             old_stop.set()
+        if old_jump_ev is not None:
+            old_jump_ev.set()
         if old_first_ev is not None:
             old_first_ev.set()
         self._sink.reset(release_device=False)
-        if pending:
-            self._reap_detached(pending)
-        if old_stream is not None:
-            old_stream.close()
-        if stale_prewarm is not None:
-            stale_prewarm.close()
-        if old_feeder is not None and old_feeder.is_alive() and old_feeder is not threading.current_thread():
-            old_feeder.join(timeout=0.12)
+        reap_batch = list(pending)
+        if old_stream is not None or stale_prewarm is not None or old_feeder is not None:
+            reap_batch.append((old_stream, stale_prewarm, old_feeder))
+        if reap_batch:
+            self._schedule_reap(reap_batch)
 
         if self._tracker.closed:
             if chosen_stream is not None:
-                chosen_stream.close()
+                self._schedule_reap([(chosen_stream, None, None)])
             return False
 
         if chosen_stream is not None:
@@ -1111,10 +1383,11 @@ class PreviewAudioController:
         else:
             new_stream = self._stream_factory(ff, self._path, seek_sec, self._tracker)
         stop_ev = threading.Event()
+        jump_ev = threading.Event()
         first_ev = threading.Event()
         feeder = threading.Thread(
             target=self._feeder_loop,
-            args=(epoch, new_stream, stop_ev, first_ev),
+            args=(epoch, new_stream, stop_ev, first_ev, jump_ev),
             daemon=True,
             name="audio-feeder",
         )
@@ -1123,12 +1396,13 @@ class PreviewAudioController:
             if not self._tracker.closed and self._stream_epoch == epoch and not self._muted:
                 self._active_stream = new_stream
                 self._active_stop = stop_ev
+                self._jump_stop_ev = jump_ev
                 self._feeder = feeder
                 self._first_written_ev = first_ev
                 installed = True
         if not installed:
             first_ev.set()
-            new_stream.close()
+            self._schedule_reap([(new_stream, None, None)])
             return False
         feeder.start()
         return True
@@ -1139,21 +1413,59 @@ class PreviewAudioController:
         stream: Any,
         stop_ev: threading.Event,
         first_ev: threading.Event,
+        jump_stop_ev: threading.Event,
     ) -> None:
         fade_offset = 0
         eof_reached = False
+        local_gen = 0
+        local_jump_ev = jump_stop_ev
+        local_first_ev = first_ev
+        read_with_gen = getattr(stream, "read_chunk_with_gen", None)
         try:
             while not stop_ev.is_set() and not self._tracker.closed:
-                raw = stream.read_chunk(timeout=0.05)
+                if callable(read_with_gen):
+                    chunk_gen, raw = read_with_gen(timeout=0.05)
+                else:
+                    chunk_gen, raw = local_gen, stream.read_chunk(timeout=0.05)
                 if raw is None:
                     eof_reached = True
                     break
                 if not raw:
+                    with self._lock:
+                        if self._stream_epoch != epoch or self._muted:
+                            break
+                        if self._jump_gen != local_gen:
+                            local_gen = self._jump_gen
+                            local_jump_ev = self._jump_stop_ev or stop_ev
+                            local_first_ev = self._first_written_ev or local_first_ev
+                            fade_offset = 0
                     continue
-                with self._lock:
-                    if self._stream_epoch != epoch or self._muted:
-                        break
-                    gain = volume_to_gain(self._volume, self._muted)
+                while True:
+                    with self._lock:
+                        if self._stream_epoch != epoch or self._muted or stop_ev.is_set():
+                            return
+                        if chunk_gen < self._jump_gen:
+                            raw = b""
+                            local_gen = self._jump_gen
+                            local_jump_ev = self._jump_stop_ev or stop_ev
+                            local_first_ev = self._first_written_ev or local_first_ev
+                            fade_offset = 0
+                            break
+                        if self._jump_gen != local_gen:
+                            local_gen = self._jump_gen
+                            local_jump_ev = self._jump_stop_ev or stop_ev
+                            local_first_ev = self._first_written_ev or local_first_ev
+                            fade_offset = 0
+                        if not self._jump_hold:
+                            gain = volume_to_gain(self._volume, self._muted)
+                            write_ev = local_jump_ev
+                            write_first_ev = local_first_ev
+                            write_gen = local_gen
+                            break
+                        rel_ev = self._jump_release_ev
+                    rel_ev.wait(timeout=0.02)
+                if not raw:
+                    continue
                 processed = scale_pcm_s16le(
                     raw,
                     gain,
@@ -1162,23 +1474,41 @@ class PreviewAudioController:
                 fade_offset += len(processed) // AUDIO_FRAME_BYTES
                 if not processed:
                     continue
-                if not self._sink.write(processed, stop_ev):
+                if not self._sink.write(processed, write_ev):
+                    with self._lock:
+                        if (
+                            self._stream_epoch == epoch
+                            and not stop_ev.is_set()
+                            and not self._muted
+                            and self._jump_gen != write_gen
+                        ):
+                            local_gen = self._jump_gen
+                            local_jump_ev = self._jump_stop_ev or stop_ev
+                            local_first_ev = self._first_written_ev or local_first_ev
+                            fade_offset = 0
+                            continue
                     break
                 with self._lock:
-                    if self._stream_epoch == epoch:
+                    if self._stream_epoch == epoch and self._jump_gen == write_gen:
                         self._stream_wrote_any = True
-                first_ev.set()
+                        write_first_ev.set()
         except Exception as exc:
             if not stop_ev.is_set() and not self._tracker.closed:
                 app_core.warn(f"预览音频喂流异常（静默降级）: {exc}", "audio")
         finally:
             first_ev.set()
+            local_first_ev.set()
             with self._lock:
                 if self._stream_epoch == epoch:
+                    if self._first_written_ev is not None:
+                        self._first_written_ev.set()
                     self._stream_wrote_any = False
+                    self._jump_hold = False
+                    self._jump_release_ev.set()
                     if not eof_reached:
                         self._active_stream = None
                         self._active_stop = None
+                        self._jump_stop_ev = None
                         self._feeder = None
                         self._first_written_ev = None
                         if not stop_ev.is_set() and not self._tracker.closed:
@@ -1204,11 +1534,12 @@ class PreviewAudioController:
             active = self._active_stream is not None
             has_pw = self._prewarm_stream is not None
             retry_after = self._write_fail_retry_after
+            jump_hold = self._jump_hold
         if not want:
             if active or has_pw:
                 self.stop(release_device=False)
             return False
-        if active and not jumped:
+        if active and not jumped and not jump_hold:
             return False
         if not active and not jumped and retry_after > 0.0 and time.monotonic() < retry_after:
             return False
@@ -1219,6 +1550,8 @@ class PreviewAudioController:
                 if not self._tracker.closed:
                     self._write_fail_retry_after = time.monotonic() + 2.0
             return False
+        if (jumped or jump_hold) and active and self._try_fast_skip(media_sec, hold=False):
+            return True
         return self._start_stream(media_sec, target_frame_idx=target_frame_idx)
 
     def wait_stream_ready(
@@ -1296,7 +1629,7 @@ class PreviewAudioController:
             ff = self._ffmpeg_bin
             origin_sec = self._probe_info.start_time_sec
         if stale is not None:
-            stale.close()
+            self._schedule_reap([(None, stale, None)])
         if self._tracker.closed:
             return
         if self._stream_factory is _PcmStream:
@@ -1313,9 +1646,9 @@ class PreviewAudioController:
                 self._prewarm_key = (int(target_frame_idx), seek_sec)
                 keep = True
         if replaced is not None:
-            replaced.close()
+            self._schedule_reap([(None, replaced, None)])
         if not keep:
-            pw.close()
+            self._schedule_reap([(None, pw, None)])
 
     def clear_prewarm(self) -> None:
         with self._lock:
@@ -1323,7 +1656,7 @@ class PreviewAudioController:
             self._prewarm_stream = None
             self._prewarm_key = None
         if stale is not None:
-            stale.close()
+            self._schedule_reap([(None, stale, None)])
 
     def audio_clock_sec(self) -> float | None:
         with self._lock:
@@ -1345,21 +1678,24 @@ class PreviewAudioController:
             self._write_fail_retry_after = 0.0
             old_stream = self._active_stream
             old_stop = self._active_stop
+            old_jump_ev = self._jump_stop_ev
             old_feeder = self._feeder
             old_first_ev = self._first_written_ev
             self._active_stream = None
             self._active_stop = None
+            self._jump_stop_ev = None
             self._feeder = None
             self._first_written_ev = None
+            self._jump_hold = False
+            self._jump_release_ev.set()
         if old_stop is not None:
             old_stop.set()
+        if old_jump_ev is not None:
+            old_jump_ev.set()
         if old_first_ev is not None:
             old_first_ev.set()
         self._sink.reset(release_device=False)
-        if old_stream is not None:
-            old_stream.close()
-        if old_feeder is not None and old_feeder.is_alive() and old_feeder is not threading.current_thread():
-            old_feeder.join(timeout=0.15)
+        self._schedule_reap([(old_stream, None, old_feeder)])
 
     @staticmethod
     def _reap_detached(items: list[tuple[Any, Any, Any]]) -> None:
@@ -1373,7 +1709,7 @@ class PreviewAudioController:
                 fdr.join(timeout=0.15)
 
     def stop_fast(self) -> None:
-        """非阻塞快速静音（供 UI 主线程 send() 调用，零 join 阻塞，子进程和线程由 IO 线程统一回收）。"""
+        """非阻塞快速静音（供 UI 主线程 send() 调用，零 join 阻塞，子进程和线程由后台回收）。"""
         with self._lock:
             if (
                 self._active_stream is None
@@ -1387,19 +1723,25 @@ class PreviewAudioController:
             self._write_fail_retry_after = 0.0
             old_stream = self._active_stream
             old_stop = self._active_stop
+            old_jump_ev = self._jump_stop_ev
             old_feeder = self._feeder
             old_first_ev = self._first_written_ev
             old_pw = self._prewarm_stream
             self._active_stream = None
             self._active_stop = None
+            self._jump_stop_ev = None
             self._feeder = None
             self._first_written_ev = None
             self._prewarm_stream = None
             self._prewarm_key = None
+            self._jump_hold = False
+            self._jump_release_ev.set()
             if old_stream is not None or old_pw is not None or old_feeder is not None:
                 self._pending_reap.append((old_stream, old_pw, old_feeder))
         if old_stop is not None:
             old_stop.set()
+        if old_jump_ev is not None:
+            old_jump_ev.set()
         if old_first_ev is not None:
             old_first_ev.set()
         self._sink.reset(release_device=False)
@@ -1416,34 +1758,53 @@ class PreviewAudioController:
             self._write_fail_retry_after = 0.0
             old_stream = self._active_stream
             old_stop = self._active_stop
+            old_jump_ev = self._jump_stop_ev
             old_feeder = self._feeder
             old_first_ev = self._first_written_ev
             old_pw = self._prewarm_stream
             self._active_stream = None
             self._active_stop = None
+            self._jump_stop_ev = None
             self._feeder = None
             self._first_written_ev = None
             self._prewarm_stream = None
             self._prewarm_key = None
+            self._jump_hold = False
+            self._jump_release_ev.set()
             pending = list(self._pending_reap)
             self._pending_reap.clear()
         if old_stop is not None:
             old_stop.set()
+        if old_jump_ev is not None:
+            old_jump_ev.set()
         if old_first_ev is not None:
             old_first_ev.set()
         self._sink.reset(release_device=release_device)
-        if pending:
-            self._reap_detached(pending)
-        if old_stream is not None:
-            old_stream.close()
-        if old_pw is not None:
-            old_pw.close()
-        if old_feeder is not None and old_feeder.is_alive() and old_feeder is not threading.current_thread():
-            old_feeder.join(timeout=0.15)
+        reap_batch = list(pending)
+        if old_stream is not None or old_pw is not None or old_feeder is not None:
+            reap_batch.append((old_stream, old_pw, old_feeder))
+        if release_device:
+            self._reap_detached(reap_batch)
+        elif reap_batch:
+            self._schedule_reap(reap_batch)
 
     def shutdown(self) -> None:
         self._tracker.kill_all(permanent=True)
         self.stop(release_device=True)
+        leftover: list[tuple[Any, Any, Any]] = []
+        with self._reap_cond:
+            self._reap_stop = True
+            self._reap_cond.notify_all()
+            rt = self._reap_thread
+        if rt is not None and rt.is_alive() and rt is not threading.current_thread():
+            rt.join(timeout=1.0)
+        with self._reap_cond:
+            while self._reap_queue:
+                leftover.append(self._reap_queue.popleft())
+            if rt is not None and not rt.is_alive():
+                self._reap_thread = None
+        if leftover:
+            self._reap_detached(leftover)
         self._sink.close()
         with self._lock:
             pt = self._probe_thread

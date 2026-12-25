@@ -67,7 +67,7 @@ def prefs_path() -> str:
 
 
 DEFAULT_UI_PREFS: dict[str, Any] = {
-    "version": 1,
+    "version": 2,
     "theme": "system",
     "window_geometry": "1380x920",
     "sash_right_width": 360,
@@ -102,6 +102,8 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "speedup_1x": True,
     "speedup_02x": True,
     "speedup_02x_factor": 10,
+    "cut_02x": False,
+    "mark_jitter": False,
     "ffmpeg_path": "auto",
     "key_repeat_speed": 30,
     "timeline_zoom_anchor": "mouse",
@@ -277,6 +279,35 @@ def _sanitize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
                 if normed == old_pair:
                     clean_kb[cid] = [new_tok]
 
+    raw_ver = raw.get("version")
+    if (
+        isinstance(raw_ver, int)
+        and not isinstance(raw_ver, bool)
+        and raw_ver < 2
+        and isinstance(vis_list, list)
+    ):
+        resolved_cur = ui_commands.resolve_keybindings(clean_kb)
+        for cid in ("jump_prev_jitter", "jump_next_jitter", "jitter_toggle"):
+            if cid in vis_list:
+                continue
+            if cid in clean_kb and clean_kb[cid] == []:
+                continue
+            vis_list.append(cid)
+            other_occ = {
+                tok
+                for oid in vis_list
+                if oid != cid and not (cid == "jitter_toggle" and oid == "pause_cycle")
+                for tok in resolved_cur.get(oid, ())
+            }
+            eff_toks = resolved_cur.get(cid, [])
+            if any(t in other_occ for t in eff_toks):
+                if cid == "jitter_toggle" and "pause_cycle" in vis_list:
+                    pc_toks = [t for t in resolved_cur.get("pause_cycle", ()) if t not in other_occ]
+                    clean_kb[cid] = pc_toks if pc_toks else []
+                else:
+                    clean_kb[cid] = []
+                resolved_cur = ui_commands.resolve_keybindings(clean_kb)
+
     out["keybindings"] = clean_kb
 
     pcm = out.get("pause_cycle_modes")
@@ -360,6 +391,8 @@ def _sanitize_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
         "show_frame_overlay",
         "speedup_1x",
         "speedup_02x",
+        "cut_02x",
+        "mark_jitter",
         "skip_identical",
         "keyframe_copy",
         "export_audio",

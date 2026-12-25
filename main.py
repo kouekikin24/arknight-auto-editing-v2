@@ -168,6 +168,13 @@ def _run_check(video=None, battle_scope_path=None) -> int:
     except Exception as exc:
         add("匹配后端可用性", False, repr(exc))
 
+    try:
+        import native_luma
+        _ok_native, _native_detail = native_luma.status_summary()
+        lines.append(f"[INFO] 进程内亮度解码  {'可用: ' if _ok_native else ''}{_native_detail}")
+    except Exception as exc:
+        lines.append(f"[INFO] 进程内亮度解码  不可用（回退 FFmpeg）: {exc}")
+
     # 可选：给一段视频就真的跑一次完整分析（打包后的端到端验收）
     if video and os.path.isfile(video):
         try:
@@ -190,7 +197,8 @@ def _run_check(video=None, battle_scope_path=None) -> int:
             uniq = {int(k): int(v) for k, v in zip(*__import__("numpy").unique(states, return_counts=True))}
             add("端到端分析", len(states) > 0,
                 f"{len(states)} 帧 / {dt:.2f}s / {dt / max(1, len(states)) * 1000:.3f} ms/帧 / "
-                f"解码={stats.get('decode_backend')} 匹配={stats.get('match_backend')} / "
+                f"解码={stats.get('decode_backend')} 匹配={stats.get('match_backend')} "
+                f"进程内解码={bool(stats.get('native_inproc'))} / "
                 f"状态分布={uniq} / context完整={ctx.get('complete')}")
         except Exception as exc:
             add("端到端分析", False, f"{type(exc).__name__}: {exc}")

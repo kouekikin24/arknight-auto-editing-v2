@@ -52,6 +52,7 @@ class _PrefsParamsMixin:
         chk_map = (
             ("speedup_1x", self.speedup_1x_chk),
             ("speedup_02x", self.speedup_02x_chk),
+            ("mark_jitter", self.mark_jitter_chk),
             ("skip_identical", self.skip_identical_chk),
             ("export_use_gpu", self.export_use_gpu_chk),
             ("keyframe_copy", self.keyframe_copy_chk),
@@ -112,7 +113,7 @@ class _PrefsParamsMixin:
                 self.threads_spin.value(), _resolve_hook("_default_cpu_threads", _default_cpu_threads, "qt_ui.settings_panel.helpers")(), 1, 64
             )
         self.params_changed.emit()
-        if key in ("speedup_1x", "speedup_02x", "speedup_02x_factor"):
+        if key in ("speedup_1x", "speedup_02x", "speedup_02x_factor", "cut_02x"):
             self.speed_params_changed.emit()
         elif key == "timeline_zoom_anchor":
             self.zoom_anchor_changed.emit(self.zoom_anchor_key())
@@ -174,6 +175,8 @@ class _PrefsParamsMixin:
             "threads": threads_val,
             "speedup_1x": self.speedup_1x_chk.isChecked(),
             "speedup_02x": self.speedup_02x_chk.isChecked(),
+            "cut_02x": bool(self._cut_02x),
+            "mark_jitter": self.mark_jitter_chk.isChecked(),
             "speedup_02x_factor": _clamp_int(self.speedup_02x_factor_spin.value(), 10, 2, 20),
             "ffmpeg_path": (self.ffmpeg_path_edit.text() or "auto").strip() or "auto",
             "key_repeat_speed": _clamp_int(self.key_repeat_speed_spin.value(), 30, 1, 120),
@@ -243,8 +246,14 @@ class _PrefsParamsMixin:
 
         if "speedup_1x" in prefs:
             self.speedup_1x_chk.setChecked(bool(prefs["speedup_1x"]))
+        if "cut_02x" in prefs:
+            self._cut_02x = prefs["cut_02x"] is True
         if "speedup_02x" in prefs:
-            self.speedup_02x_chk.setChecked(bool(prefs["speedup_02x"]))
+            self.speedup_02x_chk.setChecked(bool(prefs["speedup_02x"]) and not self._cut_02x)
+        elif self._cut_02x:
+            self.speedup_02x_chk.setChecked(False)
+        if "mark_jitter" in prefs:
+            self.mark_jitter_chk.setChecked(prefs["mark_jitter"] is True)
         if "speedup_02x_factor" in prefs:
             self.speedup_02x_factor_spin.setValue(_clamp_int(prefs["speedup_02x_factor"], 10, 2, 20))
         if "ffmpeg_path" in prefs:
@@ -490,8 +499,9 @@ class _PrefsParamsMixin:
 
     def get_speed_params(self) -> dict[str, Any]:
         return {
+            "cut_02": bool(self._cut_02x),
             "speedup_1x": self.speedup_1x_chk.isChecked(),
-            "speedup_02": self.speedup_02x_chk.isChecked(),
+            "speedup_02": self.speedup_02x_chk.isChecked() and not self._cut_02x,
             "speedup_02_factor": _clamp_int(self.speedup_02x_factor_spin.value(), 10, 2, 20),
         }
 
@@ -503,7 +513,7 @@ class _PrefsParamsMixin:
             ("线程数", self.threads_spin, int, 1, 64),
         ]
         if self.speedup_02x_chk.isChecked():
-            specs.append(("0.2x 加速倍率", self.speedup_02x_factor_spin, int, 2, 20))
+            specs.append(("0.2× 加速倍率", self.speedup_02x_factor_spin, int, 2, 20))
         specs.extend([
             ("方向键连续步进速度", self.key_repeat_speed_spin, int, 1, 120),
             ("暂停阈值 (USE 字母)", self.thr_pause_spin, float, 0.1, 1.0),
@@ -551,9 +561,8 @@ class _PrefsParamsMixin:
                 _clamp_int(self.proc_h_spin.value(), 225, 100, 1080),
             ),
             "threads": _clamp_int(self.threads_spin.value(), _resolve_hook("_default_cpu_threads", _default_cpu_threads, "qt_ui.settings_panel.helpers")(), 1, 64),
-            "speedup_1x": self.speedup_1x_chk.isChecked(),
-            "speedup_02": self.speedup_02x_chk.isChecked(),
-            "speedup_02_factor": _clamp_int(self.speedup_02x_factor_spin.value(), 10, 2, 20),
+            **self.get_speed_params(),
+            "mark_jitter": self.mark_jitter_chk.isChecked(),
             "key_repeat_speed": _clamp_int(self.key_repeat_speed_spin.value(), 30, 1, 120),
             "timeline_zoom_anchor": self.zoom_anchor_key(),
             "decode_backend": self._decode_backend_key(),

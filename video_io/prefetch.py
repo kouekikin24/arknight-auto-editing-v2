@@ -68,6 +68,9 @@ class _PrefetchWorker(threading.Thread):
         self._cap = None
         self._cap_pos: int | None = None
         self._grabbed_pos: int | None = None
+        self._ema_seek_s: float = 0.22
+        self._ema_grab_per_f: float = 0.0014
+        self._ema_frame_s: float = 0.009
 
     def _is_cancelled(self, task: _PrefetchTask) -> bool:
         io = self._io
@@ -88,6 +91,7 @@ class _PrefetchWorker(threading.Thread):
         if pos is not None and 0 <= target_idx - pos <= task.grab_seek_threshold:
             steps = target_idx - pos
             self._grabbed_pos = None
+            t_g0 = time.perf_counter()
             for i in range(steps):
                 if (i & 7) == 0 and self._is_cancelled(task):
                     return False
@@ -98,10 +102,14 @@ class _PrefetchWorker(threading.Thread):
                 self._grabbed_pos = self._cap_pos
                 self._cap_pos += 1
             self._grabbed_pos = None
+            if steps >= 8:
+                per_f = max(0.0003, min(0.010, (time.perf_counter() - t_g0) / float(steps)))
+                self._ema_grab_per_f = self._ema_grab_per_f * 0.65 + per_f * 0.35
             return not self._is_cancelled(task)
         io_pts = getattr(self._io, "pts_index", _MISSING)
         pts_idx = task.pts_index if io_pts is _MISSING else io_pts
         if pts_idx is not None:
+            t_s0 = time.perf_counter()
             state_out: dict = {}
             ok, cap_pos, grabbed_pos = _resolve_hook("_verified_seek_cap", _verified_seek_cap, _ORIG_VERIFIED_SEEK_CAP, "video_io.seek")(
                 cap,
@@ -118,7 +126,11 @@ class _PrefetchWorker(threading.Thread):
                 self._io._update_pts_index(pts_idx, state_out["pts_index"])
             self._cap_pos = cap_pos
             self._grabbed_pos = grabbed_pos
-            return ok and not self._is_cancelled(task)
+            if ok and not self._is_cancelled(task):
+                seek_dt = max(0.04, min(0.80, time.perf_counter() - t_s0))
+                self._ema_seek_s = self._ema_seek_s * 0.65 + seek_dt * 0.35
+                return True
+            return False
         self._grabbed_pos = None
         if not cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx):
             self._cap_pos = None
@@ -145,6 +157,10 @@ class _PrefetchWorker(threading.Thread):
         total_bytes: int,
         frame_bytes: int,
         task: _PrefetchTask,
+        *,
+        seek_cost_s: float | None = None,
+        grab_per_frame_s: float | None = None,
+        frame_cost_s: float | None = None,
     ) -> bool:
         if buf_len + island_len + 1 > task.max_frames:
             return False
@@ -156,10 +172,13 @@ class _PrefetchWorker(threading.Thread):
             ) != 1:
                 return False
         jump_span = nto - nti
-        # 耗时预算按本机 16 核 CPU + 4K60 H.264 实测标定；慢机偶发超预算会安全退回 6A（零错帧）
-        seek_cost = jump_span * 0.0025 if jump_span <= task.grab_seek_threshold else 0.42
-        need_s = island_len * 0.014 + seek_cost + 0.015
-        rem_s = task.eta - time.perf_counter() - task.safety_margin_s
+        grab_rate = 0.0025 if grab_per_frame_s is None else max(0.0003, float(grab_per_frame_s))
+        seek_est = 0.42 if seek_cost_s is None else max(0.04, float(seek_cost_s))
+        frame_est = 0.014 if frame_cost_s is None else max(0.002, float(frame_cost_s))
+        seek_cost = jump_span * grab_rate if jump_span <= task.grab_seek_threshold else seek_est
+        need_s = island_len * frame_est + seek_cost + 0.012
+        margin_s = task.safety_margin_s * 0.5 if island_len <= 2 else task.safety_margin_s
+        rem_s = task.eta - time.perf_counter() - margin_s
         return rem_s >= need_s
 
     def _release_cap_safe(self, cap) -> None:
@@ -212,6 +231,8 @@ class _PrefetchWorker(threading.Thread):
                             io._prefetch_ready_frames = ()
                             io._prefetch_ready_key = None
                             io._prefetch_ready_next_pos = None
+                            io._prefetch_work_started_at = time.perf_counter()
+                            io._prefetch_work_cold_open = (self._cap is None)
                             io._prefetch_state = _PREFETCH_WORKING
                             break
                         io._prefetch_cond.wait()
@@ -238,6 +259,7 @@ class _PrefetchWorker(threading.Thread):
             self._release_cap_safe(leftover)
 
     def _read_and_encode(self, canvas_wh: tuple):
+        t0 = time.perf_counter()
         if self._grabbed_pos is not None:
             pos = self._grabbed_pos
             ret, frame = self._cap.retrieve()
@@ -246,7 +268,10 @@ class _PrefetchWorker(threading.Thread):
                 self._cap_pos = None
                 return None
             self._cap_pos = pos + 1
-            return pos, _resize_to_rgb(frame, canvas_wh)
+            rgb = _resize_to_rgb(frame, canvas_wh)
+            dt = max(0.002, min(0.040, time.perf_counter() - t0))
+            self._ema_frame_s = self._ema_frame_s * 0.75 + dt * 0.25
+            return pos, rgb
         pos = self._cap_pos
         if pos is None:
             return None
@@ -255,7 +280,10 @@ class _PrefetchWorker(threading.Thread):
             self._cap_pos = None
             return None
         self._cap_pos = pos + 1
-        return pos, _resize_to_rgb(frame, canvas_wh)
+        rgb = _resize_to_rgb(frame, canvas_wh)
+        dt = max(0.002, min(0.040, time.perf_counter() - t0))
+        self._ema_frame_s = self._ema_frame_s * 0.75 + dt * 0.25
+        return pos, rgb
 
     def _execute_task(self, task: _PrefetchTask) -> None:
         io = self._io
@@ -338,6 +366,9 @@ class _PrefetchWorker(threading.Thread):
                         if self._can_pack_island(
                             cur_pos, nti, nto, island_len,
                             len(buf), total_bytes, frame_bytes, task,
+                            seek_cost_s=self._ema_seek_s * 1.15,
+                            grab_per_frame_s=self._ema_grab_per_f * 1.15,
+                            frame_cost_s=self._ema_frame_s * 1.15,
                         ):
                             pack_ok = True
                             while self._cap_pos is not None and self._cap_pos < nti:
@@ -413,6 +444,8 @@ class _PrefetchWorker(threading.Thread):
         io = self._io
         cap_to_release = None
         with io._prefetch_lock:
+            io._prefetch_est_seek_s = self._ema_seek_s
+            io._prefetch_est_grab_per_f = self._ema_grab_per_f
             can_publish = (
                 publish
                 and bool(buf)

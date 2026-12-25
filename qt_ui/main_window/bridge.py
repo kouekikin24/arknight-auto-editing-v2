@@ -26,6 +26,8 @@ class _SessionBridge(QObject):
     undo_changed = Signal(int, int)
     pause_selected = Signal(object, str)
     pause_counts = Signal(object)
+    jitter_selected = Signal(object, str)
+    jitter_counts = Signal(object)
     perf_updated = Signal(object)
     analysis_started = Signal()
     analysis_progress = Signal(int)
@@ -62,6 +64,8 @@ class _SessionBridge(QObject):
             on_undo_changed=self.undo_changed.emit,
             on_pause_selected=self.pause_selected.emit,
             on_pause_counts=self.pause_counts.emit,
+            on_jitter_selected=self.jitter_selected.emit,
+            on_jitter_counts=self.jitter_counts.emit,
             on_perf_updated=self.perf_updated.emit,
             on_analysis_started=self.analysis_started.emit,
             on_analysis_progress=self.analysis_progress.emit,

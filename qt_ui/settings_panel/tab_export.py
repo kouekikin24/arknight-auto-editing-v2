@@ -140,7 +140,7 @@ class _ExportTabMixin:
         self.export_btn = QPushButton("导出整段视频")
         self.export_btn.setProperty("role", "primary")
         self.export_btn.setIconSize(QSize(13, 13))
-        self.export_btn.setToolTip("按时间轴裁剪暂停，并应用 1×/0.2× 自动倍速合并导出为单个成片")
+        self.export_btn.setToolTip("按时间轴裁剪，应用所选 1×、0.2× 及回正裁剪设置。")
         self.export_btn.clicked.connect(self._on_export)
         exp_btn_row.addWidget(self.export_btn, 1)
         self.cancel_export_btn = QPushButton("取消")
@@ -171,7 +171,7 @@ class _ExportTabMixin:
 
         self.seg_export_header_lbl = _mk_sec_header("分段独立导出（原速素材）", content)
         self.seg_export_header_lbl.setToolTip(
-            "按裁剪点拆分为多个独立原速素材，不套用 1×/0.2× 自动倍速，适合导入剪映 / PR 二次剪辑"
+            "按裁剪点拆分为原速素材，适合剪映或 PR 二剪。应用 0.2× 与回正裁剪设置，忽略自动倍速。"
         )
         lay.addWidget(self.seg_export_header_lbl)
         c2, c2_lay = _mk_card(content, (6, 6, 6, 6))
@@ -430,6 +430,8 @@ class _ExportTabMixin:
             self.cancel_segment_export_callback()
 
     def set_export_running(self, running: bool) -> None:
+        self._export_running = bool(running)
+        self._sync_jitter_nav_enabled()
         self.export_btn.setEnabled(not running)
         self.export_btn.setProperty("active", "true" if running else "false")
         repolish(self.export_btn)
@@ -449,6 +451,8 @@ class _ExportTabMixin:
             self.export_status_lbl.setText(status)
 
     def set_segment_export_running(self, running: bool) -> None:
+        self._seg_export_running = bool(running)
+        self._sync_jitter_nav_enabled()
         self.segment_export_btn.setEnabled(not running)
         self.segment_export_btn.setProperty("active", "true" if running else "false")
         repolish(self.segment_export_btn)

@@ -511,8 +511,46 @@ QPushButton[pauseModeBtn="true"][active="true"]:hover:enabled {{
     color: {p['accent_soft_fg']};
     font-weight: 400;
 }}
+QPushButton[pauseModeBtn="true"][tone="pause_keep"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="pause_keep"][active="true"]:hover:enabled {{
+    background-color: {'rgba(100, 200, 50, 42)' if p.get('mode') == 'light' else 'rgba(100, 200, 50, 56)'};
+    border-color: {'rgba(74, 158, 30, 165)' if p.get('mode') == 'light' else 'rgba(100, 200, 50, 175)'};
+    color: {'#2B7510' if p.get('mode') == 'light' else '#8CE45C'};
+    font-weight: 400;
+}}
+QPushButton[pauseModeBtn="true"][tone="pause_cut"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="pause_cut"][active="true"]:hover:enabled {{
+    background-color: {'rgba(138, 104, 0, 44)' if p.get('mode') == 'light' else '#443300'};
+    border-color: {'rgba(116, 86, 0, 165)' if p.get('mode') == 'light' else 'rgba(196, 152, 24, 175)'};
+    color: {'#5C4500' if p.get('mode') == 'light' else '#F2D27A'};
+    font-weight: 400;
+}}
+QPushButton[pauseModeBtn="true"][tone="jitter_keep"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="jitter_keep"][active="true"]:hover:enabled,
+QPushButton[pauseModeBtn="true"][tone="orange"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="orange"][active="true"]:hover:enabled {{
+    background-color: {'rgba(235, 108, 12, 38)' if p.get('mode') == 'light' else 'rgba(255, 135, 43, 56)'};
+    border-color: {'rgba(217, 95, 2, 155)' if p.get('mode') == 'light' else 'rgba(255, 135, 43, 180)'};
+    color: {'#C25100' if p.get('mode') == 'light' else '#FFA861'};
+    font-weight: 400;
+}}
+QPushButton[pauseModeBtn="true"][tone="jitter_cut"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="jitter_cut"][active="true"]:hover:enabled {{
+    background-color: {'rgba(115, 58, 16, 46)' if p.get('mode') == 'light' else 'rgba(115, 58, 16, 220)'};
+    border-color: {'rgba(115, 58, 16, 165)' if p.get('mode') == 'light' else 'rgba(184, 98, 36, 180)'};
+    color: {'#6E340B' if p.get('mode') == 'light' else '#F2BA8E'};
+    font-weight: 400;
+}}
+QPushButton[pauseModeBtn="true"][tone="green"][active="true"],
+QPushButton[pauseModeBtn="true"][tone="green"][active="true"]:hover:enabled {{
+    background-color: {'rgba(42, 157, 94, 36)' if p.get('mode') == 'light' else 'rgba(60, 179, 113, 52)'};
+    border-color: {'rgba(42, 157, 94, 140)' if p.get('mode') == 'light' else 'rgba(60, 179, 113, 155)'};
+    color: {'#1D7A46' if p.get('mode') == 'light' else '#5CE094'};
+    font-weight: 400;
+}}
 QPushButton[pauseModeBtn="true"]:disabled,
-QPushButton[pauseModeBtn="true"][active="true"]:disabled {{
+QPushButton[pauseModeBtn="true"][active="true"]:disabled,
+QPushButton[pauseModeBtn="true"][tone][active="true"]:disabled {{
     background-color: {p['disabled_bg']};
     border-color: {p['disabled_border']};
     color: {p['disabled_fg']};

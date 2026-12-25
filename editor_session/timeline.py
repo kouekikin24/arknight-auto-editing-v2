@@ -12,7 +12,15 @@ from media_utils import preview_end_seconds, relative_pts_seconds
 from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X, FRAME_TYPE_2X
 
 from .models import MANUAL_EDIT_SOURCES, _resolve_hook
-from .segments import _resolve_time_base_ratio, fmt_time, video_size
+from .segments import (
+    _resolve_time_base_ratio,
+    find_containing_clip_for_jitter,
+    find_linked_clip_for_jitter,
+    fmt_time,
+    is_manual_jitter_edit,
+    jitter_effective_state,
+    video_size,
+)
 
 
 _ORIG__RESOLVE_TIME_BASE_RATIO = _resolve_time_base_ratio
@@ -161,14 +169,29 @@ class _TimelineMixin:
             if st <= tf <= ed:
                 ki, ko = int(seg["keep_in"]), int(seg["keep_out"])
                 if ki > ko or tf < ki or tf > ko:
+                    for jseg in self.jitter_segments:
+                        jst = int(jseg["start"])
+                        jstop = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+                        if jst <= tf < jstop:
+                            return "删回正"
                     return "已删"
                 break
+
+        for seg in self.jitter_segments:
+            if self.clip_segments and seg.get("clip_linked"):
+                continue
+            st = int(seg["start"])
+            stop = int(seg["stop"]) if "stop" in seg else int(seg["end"]) + 1
+            if st <= tf < stop and seg.get("mode", "keep") == "cut":
+                return "删回正"
 
         if self._scope_ranges is not None:
             if not any(int(s) <= tf < int(e) for s, e in self._scope_ranges):
                 return "范围外"
 
         p = self._get_params(params)
+        if p.get("cut_02") and tf < n_states and self.states_array[tf] == FRAME_TYPE_0_2X:
+            return "已删"
         speed_1x_on = bool(p.get("speedup_1x", True))
         speed_02_on = bool(p.get("speedup_02", True)) and int(p.get("speedup_02_factor", 10) or 1) > 1
         matched_speed_seg = False
@@ -277,6 +300,9 @@ class _TimelineMixin:
 
         p = self._get_params(params)
         try:
+            del_kw: dict[str, Any] = {"cut_02": p.get("cut_02", False)}
+            if any(s.get("mode", "keep") == "cut" for s in self.jitter_segments):
+                del_kw["jitter_segments"] = self.jitter_segments
             to_del = analyzer.build_delete_set(
                 self.total_frames,
                 self.states_array,
@@ -286,6 +312,7 @@ class _TimelineMixin:
                 p.get("speedup_1x", True),
                 p.get("speedup_02", True),
                 p.get("speedup_02_factor", 10),
+                **del_kw,
             )
             kept = int(np.count_nonzero(~to_del))
         except (ValueError, IndexError):
@@ -312,6 +339,35 @@ class _TimelineMixin:
             f"{name} | {w}×{h} | {fps_str} fps | {dur_str} | "
             f"预计保留 {_resolve_hook('fmt_time', fmt_time, _ORIG_FMT_TIME, 'editor_session.segments')(kept_sec)} ({kept:,} 帧，删减 {cut_pct:.1f}%)"
         )
+        if p.get("cut_02"):
+            text += f" | 0.2× 全裁 {np.count_nonzero(self.states_array == FRAME_TYPE_0_2X)} 帧"
+        jitter_cut_mask = np.zeros(self.total_frames, dtype=bool)
+        for jseg in self.jitter_segments:
+            js = max(0, int(jseg["start"]))
+            je = min(self.total_frames, int(jseg.get("stop", int(jseg["end"]) + 1)))
+            if je <= js:
+                continue
+            clip = None
+            if self.clip_segments:
+                if jseg.get("clip_linked"):
+                    clip = find_linked_clip_for_jitter(jseg, self.clip_segments)
+                elif jseg.get("mode", "keep") != "cut":
+                    clip = find_containing_clip_for_jitter(jseg, self.clip_segments)
+            if clip is not None:
+                ki, ko = int(clip["keep_in"]), int(clip["keep_out"])
+                if ki > ko:
+                    jitter_cut_mask[js:je] = True
+                else:
+                    if ki > js:
+                        jitter_cut_mask[js:min(je, ki)] = True
+                    if ko + 1 < je:
+                        jitter_cut_mask[max(js, ko + 1):je] = True
+                continue
+            if jseg.get("mode", "keep") == "cut":
+                jitter_cut_mask[js:je] = True
+        jitter_cut_frames = int(np.count_nonzero(jitter_cut_mask))
+        if jitter_cut_frames > 0:
+            text += f" | 回正裁剪 {jitter_cut_frames} 帧"
         return {
             "loaded": True,
             "analyzed": True,
@@ -331,9 +387,40 @@ class _TimelineMixin:
         if self._preview_error_msg:
             return self._preview_error_msg
         cur = self.preview_cursor()
+        ordered_j = self.ordered_jitters() if hasattr(self, "ordered_jitters") else list(self.jitter_segments)
+        if ordered_j:
+            for i, seg in enumerate(ordered_j, 1):
+                st = int(seg["start"])
+                stop = int(seg["stop"]) if "stop" in seg else int(seg["end"]) + 1
+                if st <= cur < stop:
+                    eff_mode, cut_cnt, tot_cnt = jitter_effective_state(seg, self.clip_segments)
+                    if eff_mode == "partial":
+                        clip = find_containing_clip_for_jitter(seg, self.clip_segments)
+                        cur_kept = (
+                            clip is not None
+                            and int(clip["keep_in"]) <= cur <= int(clip["keep_out"])
+                        )
+                        cur_txt = "当前保留" if cur_kept else "当前裁剪"
+                        mode_str = f"手柄微调（裁 {cut_cnt}/{tot_cnt} 帧，{cur_txt}）"
+                    else:
+                        mode_str = "裁剪" if eff_mode == "cut" else "保留"
+                    manual_tag = " | 手动" if is_manual_jitter_edit(seg, self.clip_segments) else ""
+                    note_tag = f" | {seg['note']}" if seg.get("note") else ""
+                    return (
+                        f"回正 | 第 {i}/{len(ordered_j)} 处 | "
+                        f"{st}–{stop - 1} 共 {stop - st} 帧 | 模式: {mode_str}{manual_tag}{note_tag}"
+                    )
+        elif self.jitter_report:
+            for i, mark in enumerate(self.jitter_report.markers, 1):
+                if mark.start <= cur < mark.stop:
+                    note_tag = " | 末尾未稳" if mark.review else ""
+                    return (
+                        f"回正 | 第 {i}/{len(self.jitter_report.markers)} 处 | "
+                        f"{mark.start}–{mark.stop - 1} 共 {mark.frames} 帧 | 模式: 保留{note_tag}"
+                    )
         for seg in self.pause_segments:
             if seg["start"] <= cur <= seg["end"]:
-                mode_str = {"all": "全部裁剪", "keep": "全部保留", "auto": "按设置裁剪"}.get(
+                mode_str = {"all": "裁剪", "keep": "保留", "auto": "按设置裁剪"}.get(
                     seg.get("mode", "auto"), ""
                 )
                 ord_idx = self.pause_index_of(seg["id"]) or 1
@@ -344,16 +431,18 @@ class _TimelineMixin:
         for seg in self.speed_segments:
             if seg["start"] <= cur <= seg["end"]:
                 t = seg["type"]
-                name = {FRAME_TYPE_1X: "1x", FRAME_TYPE_2X: "2x", FRAME_TYPE_0_2X: "0.2x"}.get(t, "?")
+                name = {FRAME_TYPE_1X: "1×", FRAME_TYPE_2X: "2×", FRAME_TYPE_0_2X: "0.2×"}.get(t, "?")
                 eff = 1
                 if t == FRAME_TYPE_1X and p.get("speedup_1x"):
                     eff = 2
+                if t == FRAME_TYPE_0_2X and p.get("cut_02"):
+                    return "0.2× | 全部裁剪"
                 if t == FRAME_TYPE_0_2X and p.get("speedup_02"):
                     eff = p.get("speedup_02_factor", 10)
                 try:
-                    pspeed = float((self.preview_speed or "1x").rstrip("x"))
+                    pspeed = float((self.preview_speed or "1x").rstrip("x×"))
                 except ValueError:
                     pspeed = 1.0
                 total_eff = eff * pspeed
-                return f"变速 {name}" + (f"（预览 {total_eff:g}x）" if total_eff != 1 else "")
+                return f"变速 {name}" + (f"（预览 {total_eff:g}×）" if total_eff != 1 else "")
         return "普通区域"

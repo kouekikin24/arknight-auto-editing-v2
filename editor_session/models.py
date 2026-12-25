@@ -60,6 +60,8 @@ class SessionCallbacks:
     on_undo_changed: Callable[[int, int], None] | None = None
     on_pause_selected: Callable[[int | None, str], None] | None = None
     on_pause_counts: Callable[[list[dict[str, Any]]], None] | None = None
+    on_jitter_selected: Callable[[int | None, str], None] | None = None
+    on_jitter_counts: Callable[[list[dict[str, Any]]], None] | None = None
     on_perf_updated: Callable[[dict[str, Any]], None] | None = None
     on_analysis_started: Callable[[], None] | None = None
     on_analysis_progress: Callable[[int], None] | None = None
@@ -86,6 +88,8 @@ def _default_params() -> dict[str, Any]:
         "speedup_1x": True,
         "speedup_02": True,
         "speedup_02_factor": 10,
+        "cut_02": False,
+        "mark_jitter": False,
         "key_repeat_speed": 30,
         "decode_backend": "auto",
         "match_backend": "auto",

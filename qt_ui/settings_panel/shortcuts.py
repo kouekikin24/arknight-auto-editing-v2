@@ -579,6 +579,14 @@ class _ShortcutsMixin:
                 pill.clicked.connect(lambda _=False, mode=m: self.toggle_pause_cycle_mode(mode))
                 b_lay.addWidget(pill)
             row_v.addWidget(bar)
+        elif cid == "jitter_toggle":
+            bar = QFrame(row_frame)
+            bar.setProperty("scCycleBar", True)
+            b_lay = QHBoxLayout(bar)
+            b_lay.setContentsMargins(8, 1, 0, 1)
+            b_lay.setSpacing(4)
+            b_lay.addWidget(_mk_label("切换项：保留 ⇄ 裁剪（可与暂停同键）", muted=True, wrap=True), 1)
+            row_v.addWidget(bar)
         elif cid in ui_commands.WHEEL_MODE_CMD_MAP:
             wm_mode = ui_commands.WHEEL_MODE_CMD_MAP[cid]
             dir_bar = _WheelDirBar(

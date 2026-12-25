@@ -15,6 +15,7 @@ from media_utils import (
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QFont,
     QFontMetrics,
@@ -41,7 +42,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from editor_session import is_manual_jitter_edit
 from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X, FRAME_TYPE_2X
+from jitter import Marker
 from qt_ui.theme import (
     DARK_PALETTE,
     STYLE_METRICS,
@@ -90,6 +93,13 @@ _PAUSE_COLORS: dict[int, QColor] = {
 _CLIP_KEEP_COLOR = QColor("#20B2AA")
 _CLIP_DEL_COLOR = QColor("#143C3C")
 _CLIP_HANDLE_COLOR = QColor("#00E6C8")
+_JITTER_BAND_Y1 = 19
+_JITTER_BAND_Y2 = 29
+_JITTER_MIN_PX = 5.0
+_JITTER_KEEP_COLOR = QColor("#FF872B")
+_JITTER_CUT_FILL = QColor(115, 58, 16, 225)
+_JITTER_CUT_HATCH = QColor(255, 135, 43, 195)
+_JITTER_CUT_BORDER = QColor(255, 135, 43, 165)
 _MANUAL_BADGE_COLOR = QColor("#FFD54F")
 _THUMB_COUNT = 16
 _THUMB_VIEWPORT_MAX = 24
@@ -103,9 +113,6 @@ _TRACK_WAVE_Y2 = _SPEED_BAND_Y2
 _BASE_TRACK_FILL = QColor("#08292C")
 _BASE_BORDER_COLOR = QColor("#0E6E75")
 _BASE_SLOT_SEP = QColor(14, 110, 117, 96)
-_BASE_PILL_BG = QColor(2, 58, 63, 214)
-_BASE_PILL_BORDER = QColor(17, 124, 132, 160)
-_BASE_TITLE_COLOR = QColor("#D8F5F7")
 _BASE_TRACK_HINT = QColor("#8BC9CD")
 _WAVE_BG_DARK = QColor("#0A2530")
 _WAVE_BG_LIGHT = QColor("#0C2B38")
@@ -114,8 +121,6 @@ _WAVE_BORDER_LIGHT = QColor("#1B6680")
 _WAVE_BASELINE_COLOR = QColor(76, 194, 255, 58)
 _WAVE_BAR_COLOR = QColor("#38BDF8")
 _WAVE_POLY_FILL = QColor(56, 189, 248, 125)
-_WAVE_BADGE_BG = QColor(10, 37, 48, 200)
-_WAVE_BADGE_FG = QColor("#7DD3FC")
 _WAVE_MUTED_FG = QColor("#7E9AA8")
 _COARSE_GUIDE_COLOR = QColor(255, 255, 255, 22)
 _COARSE_TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
@@ -154,6 +159,7 @@ class TimelineCanvas(QWidget):
 
     seek_requested = Signal(int)
     pause_selected = Signal(object)
+    jitter_selected = Signal(object)
     clip_drag_started = Signal()
     clip_handle_moved = Signal(int, str, int)
     drag_ended = Signal()
@@ -178,9 +184,13 @@ class TimelineCanvas(QWidget):
         self.scroll_offset: float = 0.0
         self.current_frame_idx: int = 0
         self.selected_pause_id: int | None = None
+        self.selected_jitter_id: int | None = None
 
         self.pause_segments: list[dict[str, Any]] = []
         self.speed_segments: list[dict[str, Any]] = []
+        self.jitter_segments: list[dict[str, Any]] = []
+        self.jitter_marks: tuple[Marker, ...] = ()
+        self.cut_02 = False
         self.clip_segments: list[dict[str, Any]] = []
         self._thumb_cache: OrderedDict[int, QImage] = OrderedDict()
         self._thumb_keys: list[int] = []
@@ -268,7 +278,12 @@ class TimelineCanvas(QWidget):
             self.update()
 
     def _is_unanalyzed(self) -> bool:
-        return not self.pause_segments and not self.speed_segments and not self.clip_segments
+        return (
+            not self.pause_segments
+            and not self.speed_segments
+            and not self.clip_segments
+            and not self.jitter_segments
+        )
 
     def _base_duration_sec(self) -> float:
         if self.total_frames <= 0 or self.fps <= 0.0:
@@ -707,6 +722,7 @@ class TimelineCanvas(QWidget):
                 self._paint_speed_band(painter, w)
                 self._paint_pause_band(painter, w)
                 self._paint_clip_band(painter, w)
+                self._paint_jitter_marks(painter, w)
                 self._paint_ticks(painter, w, h)
             finally:
                 painter.end()
@@ -739,18 +755,6 @@ class TimelineCanvas(QWidget):
         bw = min(3, xi2 - xi1)
         if bw > 0:
             painter.fillRect(xi1, y1, bw, 3, _MANUAL_BADGE_COLOR)
-
-    def _format_base_duration(self) -> str:
-        dur_s = self._base_duration_sec()
-        if dur_s <= 0.0:
-            return ""
-        total_sec = max(0, int(round(dur_s)))
-        if total_sec >= 3600:
-            hh, rem = divmod(total_sec, 3600)
-            mm, ss = divmod(rem, 60)
-            return f"{hh}:{mm:02d}:{ss:02d}"
-        mm, ss = divmod(total_sec, 60)
-        return f"{mm:02d}:{ss:02d}"
 
     def _paint_base_track(self, painter: QPainter, w: int) -> None:
         if not self._is_unanalyzed():
@@ -821,31 +825,6 @@ class TimelineCanvas(QWidget):
                 upper_rect,
                 Qt.AlignmentFlag.AlignCenter,
                 "未分析 · 点击或拖动时间轴预览",
-            )
-
-        # 左上轻盈半透明文件名 + 时长小胶囊（不横跨遮挡缩略图）
-        dur_str = self._format_base_duration()
-        left_title = f"{self._video_label}  {dur_str}".strip() if self._video_label else dur_str
-        if left_title and vis_w >= 88.0:
-            pill_font = QFont()
-            pill_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
-            pill_font.setPointSizeF(7.5)
-            painter.setFont(pill_font)
-            fm_pill = QFontMetrics(pill_font)
-            max_pill_w = min(vis_w - 8.0, 260.0)
-            avail_txt = max(24.0, max_pill_w - 12.0)
-            elided = fm_pill.elidedText(left_title, Qt.TextElideMode.ElideMiddle, int(avail_txt))
-            pill_w = min(max_pill_w, float(fm_pill.horizontalAdvance(elided)) + 12.0)
-            pill_rect = QRectF(vis_l + 4.0, film_y1 + 3.0, pill_w, 17.0)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(_BASE_PILL_BORDER, snap_pen_width(1.0, dpr)))
-            painter.setBrush(_BASE_PILL_BG)
-            painter.drawRoundedRect(pill_rect, 3.0, 3.0)
-            painter.setPen(_BASE_TITLE_COLOR)
-            painter.drawText(
-                QRectF(pill_rect.left() + 6.0, pill_rect.top(), max(1.0, pill_w - 10.0), pill_rect.height()),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                elided,
             )
 
         painter.restore()
@@ -1035,22 +1014,6 @@ class TimelineCanvas(QWidget):
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.drawPolyline(QPolygonF(top_pts))
                         painter.drawPolyline(QPolygonF(bot_pts))
-
-            if vis_w >= 140.0:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                wf_font = QFont()
-                wf_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
-                wf_font.setPointSizeF(7.0)
-                painter.setFont(wf_font)
-                fm_wf = QFontMetrics(wf_font)
-                badge_txt = "音频波形"
-                bw = float(fm_wf.horizontalAdvance(badge_txt)) + 10.0
-                badge_rect = QRectF(vis_l + 4.0, wave_y1 + 2.0, bw, wave_h - 4.0)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(_WAVE_BADGE_BG)
-                painter.drawRoundedRect(badge_rect, 2.5, 2.5)
-                painter.setPen(_WAVE_BADGE_FG)
-                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
         elif wf is not None and status == "loading" and vis_w >= 120.0:
             wf_font = QFont()
             wf_font.setFamilies(["Microsoft YaHei UI", "Segoe UI", "sans-serif"])
@@ -1100,6 +1063,139 @@ class TimelineCanvas(QWidget):
             col = _SPEED_COLORS.get(seg.get("type"))
             if col is not None:
                 self._fill_band(painter, xs, xe, _SPEED_BAND_Y1, _SPEED_BAND_Y2, w, col)
+            if self.cut_02 and seg.get("type") == FRAME_TYPE_0_2X:
+                self._fill_band(painter, xs, xe, _PAUSE_BAND_Y1, _CLIP_HANDLE_Y1, w, _PAUSE_COLORS[1])
+
+    def _iter_jitter_items(self) -> list[dict[str, Any]]:
+        if self.jitter_segments:
+            return self.jitter_segments
+        if not self.jitter_marks:
+            return []
+        return [
+            {
+                "id": None,
+                "start": int(m.start),
+                "end": max(int(m.start), int(m.stop) - 1),
+                "mode": "keep",
+                "edit_source": "auto",
+            }
+            for m in self.jitter_marks
+        ]
+
+    def _find_clip_for_jitter(self, seg: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.clip_segments:
+            return None
+        js = int(seg["start"])
+        je = int(seg["stop"]) if "stop" in seg else int(seg["end"]) + 1
+        if not seg.get("clip_linked"):
+            return None
+        cid = seg.get("clip_id")
+        if cid is not None:
+            for c in self.clip_segments:
+                if c.get("id") == cid and int(c["start"]) == js and je <= int(c["end"]) + 1:
+                    return c
+        for c in self.clip_segments:
+            if int(c["start"]) == js and je <= int(c["end"]) + 1:
+                return c
+        return None
+
+    def _find_containing_clip_for_jitter(self, seg: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.clip_segments:
+            return None
+        linked = self._find_clip_for_jitter(seg)
+        if linked is not None:
+            return linked
+        js = int(seg["start"])
+        je = int(seg["stop"]) if "stop" in seg else int(seg["end"]) + 1
+        for c in self.clip_segments:
+            if int(c["start"]) <= js and je <= int(c["end"]) + 1:
+                return c
+        return None
+
+    def _paint_jitter_marks(self, painter: QPainter, w: int) -> None:
+        sel_color = QColor("#FFFFFF")
+        hatch_brush = QBrush(_JITTER_CUT_HATCH, Qt.BrushStyle.BDiagPattern)
+        band_h = _JITTER_BAND_Y2 - _JITTER_BAND_Y1
+
+        def _paint_cut_box(ax1: int, ax2: int) -> None:
+            if ax2 <= ax1:
+                return
+            r = QRectF(float(ax1), float(_JITTER_BAND_Y1), float(ax2 - ax1), float(band_h))
+            painter.fillRect(r, _JITTER_CUT_FILL)
+            painter.fillRect(r, hatch_brush)
+            painter.fillRect(ax1, _JITTER_BAND_Y1, ax2 - ax1, 1, _JITTER_CUT_BORDER)
+            painter.fillRect(ax1, _JITTER_BAND_Y2 - 1, ax2 - ax1, 1, _JITTER_CUT_BORDER)
+
+        def _paint_keep_box(ax1: int, ax2: int) -> None:
+            if ax2 <= ax1:
+                return
+            r = QRectF(float(ax1), float(_JITTER_BAND_Y1), float(ax2 - ax1), float(band_h))
+            painter.fillRect(r, _JITTER_KEEP_COLOR)
+
+        for seg in self._iter_jitter_items():
+            js = int(seg["start"])
+            je = int(seg["stop"]) if "stop" in seg else int(seg["end"]) + 1
+            left = self._f2x(js, w)
+            right = self._f2x(je, w)
+            vis_right = max(right, left + _JITTER_MIN_PX)
+            if vis_right <= 0 or left >= w:
+                continue
+            xi1 = max(0, int(left))
+            xi2 = min(w, int(math.ceil(vis_right)))
+            if xi2 <= xi1:
+                continue
+            if seg.get("clip_linked"):
+                clip = self._find_clip_for_jitter(seg)
+            elif seg.get("mode") == "cut":
+                clip = None
+            else:
+                clip = self._find_containing_clip_for_jitter(seg)
+            if clip is not None:
+                ki, ko = int(clip["keep_in"]), int(clip["keep_out"])
+                if ki > ko:
+                    k_lo = k_hi = js
+                else:
+                    k_lo = max(js, ki)
+                    k_hi = min(je, ko + 1)
+                if k_hi <= k_lo:
+                    _paint_cut_box(xi1, xi2)
+                elif k_lo <= js and k_hi >= je:
+                    _paint_keep_box(xi1, xi2)
+                elif (right - left) < _JITTER_MIN_PX:
+                    cut_frames = (je - js) - (k_hi - k_lo)
+                    if cut_frames * 2 >= (je - js):
+                        _paint_cut_box(xi1, xi2)
+                    else:
+                        _paint_keep_box(xi1, xi2)
+                else:
+                    xk1 = max(xi1, min(xi2, int(self._f2x(k_lo, w))))
+                    xk2 = max(xk1, min(xi2, int(self._f2x(k_hi, w))))
+                    if xk1 > xi1:
+                        _paint_cut_box(xi1, xk1)
+                    if xk2 > xk1:
+                        _paint_keep_box(xk1, xk2)
+                    if xi2 > xk2:
+                        _paint_cut_box(xk2, xi2)
+            elif seg.get("mode") == "cut":
+                _paint_cut_box(xi1, xi2)
+            else:
+                _paint_keep_box(xi1, xi2)
+            is_sel = (
+                self.selected_jitter_id is not None
+                and seg.get("id") is not None
+                and int(seg["id"]) == int(self.selected_jitter_id)
+            )
+            if is_sel:
+                bw = 2 if (xi2 - xi1) >= 6 else 1
+                bh = 2 if band_h >= 6 else 1
+                painter.fillRect(xi1, _JITTER_BAND_Y1, xi2 - xi1, bh, sel_color)
+                painter.fillRect(xi1, _JITTER_BAND_Y2 - bh, xi2 - xi1, bh, sel_color)
+                painter.fillRect(xi1, _JITTER_BAND_Y1, bw, band_h, sel_color)
+                painter.fillRect(xi2 - bw, _JITTER_BAND_Y1, bw, band_h, sel_color)
+            if is_manual_jitter_edit(seg, self.clip_segments):
+                bx = float(xi1 + 2) if (is_sel and (xi2 - xi1) >= 8) else float(xi1)
+                by = _JITTER_BAND_Y1 + 2 if (is_sel and (xi2 - xi1) >= 8) else _JITTER_BAND_Y1
+                self._paint_manual_badge(painter, bx, float(xi2), by, w)
 
     def _paint_pause_band(self, painter: QPainter, w: int) -> None:
         sel_color = QColor("#FFFFFF")
@@ -1613,9 +1709,40 @@ class TimelineCanvas(QWidget):
                     self._set_zoom(1.0)
             self.shortcut_triggered.emit(cmd_id, tf)
 
-    def _select_pause_at_band(self, ey: float, tf: int) -> None:
+    def _hit_jitter_at(self, ex: float, ey: float, w: int, tf: int) -> dict[str, Any] | None:
+        if not self.jitter_segments or self.total_frames <= 0:
+            return None
+        best: tuple[float, dict[str, Any]] | None = None
+        for seg in self.jitter_segments:
+            left = self._f2x(int(seg["start"]), w)
+            right = self._f2x(int(seg["end"]) + 1, w)
+            vis_right = max(right, left + max(_JITTER_MIN_PX, 6.0))
+            if (left - 2.0) <= ex <= (vis_right + 2.0):
+                dist = abs(ex - 0.5 * (left + vis_right))
+                if best is None or dist < best[0]:
+                    best = (dist, seg)
+        if best is None:
+            return None
+        seg = best[1]
+        if _JITTER_BAND_Y1 - 2 <= ey <= _JITTER_BAND_Y2 + 2:
+            return seg
+        in_pause = any(int(p["start"]) <= tf <= int(p["end"]) for p in self.pause_segments)
+        return None if in_pause else seg
+
+    def _select_pause_at_band(
+        self, ey: float, tf: int, *, ex: float | None = None, w: int | None = None
+    ) -> None:
         if not (_PAUSE_BAND_Y1 <= ey <= _PAUSE_BAND_Y2 + 3):
             return
+        if ex is not None and w is not None:
+            hit_j = self._hit_jitter_at(ex, ey, w, tf)
+            if hit_j is not None:
+                jid = int(hit_j["id"])
+                self.selected_jitter_id = jid
+                self.mark_dirty()
+                self.update()
+                self.jitter_selected.emit(jid)
+                return
         clicked_seg_id: int | None = None
         for seg in self.pause_segments:
             if int(seg["start"]) <= tf <= int(seg["end"]):
@@ -1626,11 +1753,40 @@ class TimelineCanvas(QWidget):
             self.mark_dirty()
             self.update()
             self.pause_selected.emit(clicked_seg_id)
-        elif self.selected_pause_id is not None:
-            self.selected_pause_id = None
-            self.mark_dirty()
-            self.update()
-            self.pause_selected.emit(None)
+        else:
+            changed = False
+            if self.selected_pause_id is not None:
+                self.selected_pause_id = None
+                changed = True
+                self.pause_selected.emit(None)
+            if self.selected_jitter_id is not None:
+                self.selected_jitter_id = None
+                changed = True
+                self.jitter_selected.emit(None)
+            if changed:
+                self.mark_dirty()
+                self.update()
+
+    def _disambiguate_coexistent_cmds(
+        self,
+        matched: list[str],
+        ex: float,
+        ey: float,
+        w: int,
+        tf: int | None,
+    ) -> tuple[list[str], int | None]:
+        eff_matched = list(matched)
+        eff_tf = tf
+        hit_j = self._hit_jitter_at(ex, ey, w, tf) if tf is not None else None
+        if "pause_cycle" in eff_matched and "jitter_toggle" in eff_matched:
+            if hit_j is not None:
+                eff_matched = [c for c in eff_matched if c != "pause_cycle"]
+                eff_tf = int(hit_j["start"])
+            else:
+                eff_matched = [c for c in eff_matched if c != "jitter_toggle"]
+        elif "jitter_toggle" in eff_matched and hit_j is not None:
+            eff_tf = int(hit_j["start"])
+        return eff_matched, eff_tf
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         ex = event.position().x()
@@ -1675,7 +1831,8 @@ class TimelineCanvas(QWidget):
                     if self.total_frames > 0
                     else None
                 )
-                self._trigger_matched_commands(matched, tf, anchor_x=ex)
+                eff_matched, eff_tf = self._disambiguate_coexistent_cmds(matched, ex, ey, w, tf)
+                self._trigger_matched_commands(eff_matched, eff_tf, anchor_x=ex)
                 event.accept()
                 return
 
@@ -1698,7 +1855,7 @@ class TimelineCanvas(QWidget):
             self.active_handle = None
             return
 
-        self._select_pause_at_band(ey, tf)
+        self._select_pause_at_band(ey, tf, ex=ex, w=w)
 
         if red_hit:
             self.active_handle = ("red",)
@@ -1771,7 +1928,7 @@ class TimelineCanvas(QWidget):
             ex = event.position().x()
             ey = event.position().y()
             tf = max(0, min(self._x2f(ex, w), self.total_frames - 1))
-            self._select_pause_at_band(ey, tf)
+            self._select_pause_at_band(ey, tf, ex=ex, w=w)
             self.seek_requested.emit(tf)
         if had_interaction:
             self.drag_ended.emit()
@@ -1803,12 +1960,15 @@ class TimelineCanvas(QWidget):
             event.ignore()
             return
         w = max(1, self.width())
+        ex = event.position().x()
+        ey = event.position().y()
         tf = (
-            max(0, min(self._x2f(event.position().x(), w), self.total_frames - 1))
+            max(0, min(self._x2f(ex, w), self.total_frames - 1))
             if self.total_frames > 0
             else None
         )
-        self._trigger_matched_commands(matched, tf, anchor_x=event.position().x())
+        eff_matched, eff_tf = self._disambiguate_coexistent_cmds(matched, ex, ey, w, tf)
+        self._trigger_matched_commands(eff_matched, eff_tf, anchor_x=ex)
         event.accept()
 
 
@@ -1882,6 +2042,7 @@ class QtTimelineWidget(QFrame):
 
     seek_requested = Signal(int)
     pause_selected = Signal(object)
+    jitter_selected = Signal(object)
     clip_drag_started = Signal()
     clip_handle_moved = Signal(int, str, int)
     drag_ended = Signal()
@@ -1973,6 +2134,7 @@ class QtTimelineWidget(QFrame):
 
         self.canvas.seek_requested.connect(self.seek_requested)
         self.canvas.pause_selected.connect(self.pause_selected)
+        self.canvas.jitter_selected.connect(self.jitter_selected)
         self.canvas.thumbnail_viewport_requested.connect(self.thumbnail_viewport_requested)
         self.canvas.clip_drag_started.connect(self.clip_drag_started)
         self.canvas.clip_handle_moved.connect(self.clip_handle_moved)
@@ -2232,6 +2394,7 @@ class QtTimelineWidget(QFrame):
                 self.canvas._thumb_req_timer.stop()
             self.canvas.current_frame_idx = 0
             self.canvas.selected_pause_id = None
+            self.canvas.selected_jitter_id = None
             self.canvas._panning = False
             self.canvas._pan_button = None
             self.canvas.active_handle = None
@@ -2273,9 +2436,19 @@ class QtTimelineWidget(QFrame):
         pauses: list[dict[str, Any]],
         speeds: list[dict[str, Any]],
         clips: list[dict[str, Any]],
+        *,
+        jitter_segments: list[dict[str, Any]] | None = None,
+        selected_jitter_id: int | None = None,
+        jitter_marks: tuple[Marker, ...] = (),
     ) -> None:
         self.canvas.pause_segments = [dict(s) for s in pauses]
         self.canvas.speed_segments = [dict(s) for s in speeds]
+        self.canvas.jitter_segments = [dict(s) for s in (jitter_segments or ())]
+        if not self.canvas.jitter_segments:
+            self.canvas.selected_jitter_id = None
+        elif jitter_segments is not None or selected_jitter_id is not None:
+            self.canvas.selected_jitter_id = selected_jitter_id
+        self.canvas.jitter_marks = tuple(jitter_marks or ())
         self.canvas.clip_segments = [dict(s) for s in clips]
         if not self.canvas._is_unanalyzed():
             self.canvas._thumb_req_timer.stop()
@@ -2310,6 +2483,10 @@ class QtTimelineWidget(QFrame):
 
     def set_selected_pause(self, seg_id: int | None) -> None:
         self.canvas.selected_pause_id = seg_id
+        self.canvas.redraw()
+
+    def set_selected_jitter(self, seg_id: int | None) -> None:
+        self.canvas.selected_jitter_id = seg_id
         self.canvas.redraw()
 
     def ensure_pointer_visible(self) -> None:

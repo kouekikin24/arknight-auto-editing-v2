@@ -32,7 +32,7 @@ _MANUAL_EDIT_SOURCES = frozenset({"user_click", "user_drag"})
 _PAUSE_CYCLE_ORDER = ("keep", "auto", "all")
 
 
-_PAUSE_CYCLE_LABELS = {"keep": "保留", "auto": "按设置裁剪", "all": "全部裁剪"}
+_PAUSE_CYCLE_LABELS = {"keep": "保留", "auto": "按设置裁剪", "all": "裁剪"}
 
 
 _BITRATE_MODE_ITEMS: tuple[tuple[str, str], ...] = (

@@ -56,8 +56,16 @@ class QtSettingsPanel(
     params_changed = Signal()
     ffmpeg_path_changed = Signal(str)
     reset_prefs_requested = Signal()
+    prev_pause_requested = Signal()
+    next_pause_requested = Signal()
+    jump_pause_requested = Signal(int)
     single_pause_requested = Signal(int, str)
     apply_pause_requested = Signal(str)
+    prev_jitter_requested = Signal()
+    next_jitter_requested = Signal()
+    jump_jitter_requested = Signal(int)
+    single_jitter_requested = Signal(int, str)
+    apply_jitter_requested = Signal(str)
     export_requested = Signal()
     cancel_export_requested = Signal()
     segment_export_requested = Signal()
@@ -79,8 +87,16 @@ class QtSettingsPanel(
         self.reset_prefs_callback = None
         self.single_pause_callback = None
         self.apply_pause_callback = None
+        self.single_jitter_callback = None
+        self.apply_jitter_callback = None
 
         self.selected_pause_id: int | None = None
+        self.selected_jitter_id: int | None = None
+        self._pause_params_open: bool = False
+        self._cut_02x: bool = False
+        self._export_running: bool = False
+        self._seg_export_running: bool = False
+        self._jitter_total_count: int = 0
         self.profile: gpu_caps.GpuProfile | None = None
         self._palette: dict[str, str] = dict(DARK_PALETTE)
         self._closing = False
@@ -197,6 +213,18 @@ class QtSettingsPanel(
         self._refresh_match_guide()
         if hasattr(self, "btn_toggle_sc"):
             self.btn_toggle_sc.setIcon(_resolve_hook("vector_icon", vector_icon)("chev_down" if self._sc_open else "chev_right", fg, 11, dpr=dpr))
+        if hasattr(self, "btn_toggle_pause_params"):
+            self.btn_toggle_pause_params.setIcon(_resolve_hook("vector_icon", vector_icon)("chev_down" if self._pause_params_open else "chev_right", fg, 11, dpr=dpr))
+        if hasattr(self, "btn_prev_pause"):
+            self.btn_prev_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("prev", muted, 10, dpr=dpr))
+        if hasattr(self, "btn_next_pause"):
+            self.btn_next_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("next", muted, 10, dpr=dpr))
+        if hasattr(self, "btn_prev_jitter"):
+            self.btn_prev_jitter.setIcon(_resolve_hook("vector_icon", vector_icon)("prev", muted, 10, dpr=dpr))
+        if hasattr(self, "btn_next_jitter"):
+            self.btn_next_jitter.setIcon(_resolve_hook("vector_icon", vector_icon)("next", muted, 10, dpr=dpr))
+        if hasattr(self, "_sync_pause_swatch_style"):
+            self._sync_pause_swatch_style()
         if hasattr(self, "btn_reset_sc_all"):
             self.btn_reset_sc_all.setIcon(_resolve_hook("vector_icon", vector_icon)("reset", muted, 12, dpr=dpr))
         if hasattr(self, "reset_prefs_btn"):
@@ -228,7 +256,7 @@ class QtSettingsPanel(
         self.tab_widget.addTab(self._tab_basic, "基本")
         self.tab_widget.addTab(self._tab_perf, "性能/GPU")
         self.tab_widget.addTab(self._tab_match, "匹配阈值")
-        self.tab_widget.addTab(self._tab_pause, "暂停处理")
+        self.tab_widget.addTab(self._tab_pause, "暂停/回正")
         self.tab_widget.addTab(self._tab_export, "导出")
 
         self._build_basic(self._tab_basic)

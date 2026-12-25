@@ -366,7 +366,8 @@ def build_delete_set(total: int, states: np.ndarray,
                      pause_segments: list, speed_segments: list,
                      clip_segments: list,
                      speedup_1x: bool, speedup_02: bool,
-                     speedup_02_factor: int) -> np.ndarray:
+                     speedup_02_factor: int, *, cut_02: bool = False,
+                     jitter_segments: list | None = None) -> np.ndarray:
     del_mask = np.zeros(total, dtype=bool)
 
     for seg in pause_segments:
@@ -390,10 +391,25 @@ def build_delete_set(total: int, states: np.ndarray,
             if ko < e:
                 del_mask[ko + 1:e + 1] = True
 
+    if jitter_segments:
+        has_clips = bool(clip_segments)
+        for seg in jitter_segments:
+            if has_clips and seg.get('clip_linked'):
+                continue
+            if seg.get('mode', 'keep') != 'cut':
+                continue
+            s = max(0, int(seg['start']))
+            raw_stop = seg['stop'] if 'stop' in seg else int(seg['end']) + 1
+            e_ex = min(total, int(raw_stop))
+            if e_ex > s:
+                del_mask[s:e_ex] = True
+
     if speedup_1x:
         del_mask |= _speedup_mask(states, FRAME_TYPE_1X, 2, del_mask)
 
-    if speedup_02 and speedup_02_factor > 1:
+    if cut_02:
+        del_mask |= states == FRAME_TYPE_0_2X
+    elif speedup_02 and speedup_02_factor > 1:
         del_mask |= _speedup_mask(states, FRAME_TYPE_0_2X, speedup_02_factor, del_mask)
 
     return del_mask

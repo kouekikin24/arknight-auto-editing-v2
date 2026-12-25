@@ -169,6 +169,14 @@ def external_tools(args) -> list[Path]:
         for dll in sorted(ffmpeg.parent.iterdir(), key=lambda p: p.name.casefold()):
             if dll.is_file() and _FFMPEG_DLL_RE.match(dll.name):
                 tools.append(dll)
+        native_dll = ffmpeg.parent / 'arknight_luma.dll'
+        if not native_dll.is_file() and args.ffmpeg_dir is None:
+            native_dll = ROOT / 'arknight_luma.dll'
+        if native_dll.is_file() and native_dll not in tools:
+            tools.append(native_dll)
+        elif not native_dll.is_file():
+            print('[build] Warning: arknight_luma.dll was not found; full package will use ffmpeg.exe fallback.',
+                  flush=True)
     else:
         print('[build] Warning: ffmpeg.exe was not found. Only the lite package will be built.',
               flush=True)

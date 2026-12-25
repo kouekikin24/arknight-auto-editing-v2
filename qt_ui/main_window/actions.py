@@ -112,6 +112,22 @@ class _ActionsMixin:
         if had_override and not self._status_override:
             self._refresh_info_line()
 
+    def jump_prev_jitter(self) -> None:
+        had_override = bool(self._status_override)
+        self._clear_transient_status_override()
+        self.session.jump_prev_jitter()
+        self.timeline.ensure_pointer_visible()
+        if had_override and not self._status_override:
+            self._refresh_info_line()
+
+    def jump_next_jitter(self) -> None:
+        had_override = bool(self._status_override)
+        self._clear_transient_status_override()
+        self.session.jump_next_jitter()
+        self.timeline.ensure_pointer_visible()
+        if had_override and not self._status_override:
+            self._refresh_info_line()
+
     def _cancel_timeline_drag_if_active(self) -> None:
         canvas = self.timeline.canvas
         in_drag = bool(
@@ -153,6 +169,7 @@ class _ActionsMixin:
     def _clear_pause_selection(self) -> None:
         self._clear_transient_status_override()
         self.session.select_pause(None)
+        self.session.select_jitter(None)
         self._refresh_info_line()
 
     def _on_timeline_drag_ended(self) -> None:
@@ -540,7 +557,7 @@ class _ActionsMixin:
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("保留手动修改？")
-        mode_name = {"keep": "全保留", "auto": "按设置裁剪", "all": "全删"}.get(mode, mode)
+        mode_name = {"keep": "全部保留", "auto": "按设置裁剪", "all": "全部裁剪"}.get(mode, mode)
         box.setText(f"检测到 {manual_cnt} 处手动修改过的暂停段。\n执行「{mode_name}」时如何处理这些手动修改？")
         btn_preserve = box.addButton("保留手动修改", QMessageBox.ButtonRole.AcceptRole)
         btn_overwrite = box.addButton("覆盖全部", QMessageBox.ButtonRole.DestructiveRole)
@@ -571,6 +588,49 @@ class _ActionsMixin:
         if res.get("total", 0) > 0 and not self._is_active_task_status_override():
             self._status_override = (
                 f"批量暂停处理：更新 {res['updated']} 段，"
+                f"保留手动修改 {res['skipped_manual']} 段（共 {res['total']} 段）"
+            )
+            self._refresh_info_line()
+
+    def _on_single_jitter(self, seg_id: int, mode: str) -> None:
+        had_override = bool(self._status_override)
+        self._clear_transient_status_override()
+        if had_override and not self._status_override:
+            self._refresh_info_line()
+        self.session.set_single_jitter_mode(seg_id, mode)
+
+    def _ask_manual_jitter_policy(self, manual_cnt: int, mode: str) -> bool | None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("保留手动修改？")
+        mode_name = {"keep": "全部保留", "cut": "全部裁剪"}.get(mode, mode)
+        box.setText(f"检测到 {manual_cnt} 处手动修改过的回正段。\n执行「{mode_name}」时如何处理这些手动修改？")
+        btn_preserve = box.addButton("保留手动修改", QMessageBox.ButtonRole.AcceptRole)
+        btn_overwrite = box.addButton("覆盖全部", QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_preserve)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_preserve:
+            return True
+        if clicked is btn_overwrite:
+            return False
+        if clicked is btn_cancel:
+            return None
+        return None
+
+    def _on_apply_jitter(self, mode: str) -> None:
+        manual_cnt = self.session.count_manual_jitter_edits()
+        preserve_manual = True
+        if manual_cnt > 0 and self.session.jitter_segments:
+            choice = self._ask_manual_jitter_policy(manual_cnt, mode)
+            if self._closing or self._cleaned_up or choice is None:
+                return
+            preserve_manual = choice
+        res = self.session.apply_jitter_mode(mode, preserve_manual=preserve_manual)
+        if res.get("total", 0) > 0 and not self._is_active_task_status_override():
+            self._status_override = (
+                f"批量回正处理：更新 {res['updated']} 段，"
                 f"保留手动修改 {res['skipped_manual']} 段（共 {res['total']} 段）"
             )
             self._refresh_info_line()

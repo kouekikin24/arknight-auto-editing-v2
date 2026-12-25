@@ -9,7 +9,7 @@ def check_tool_layout(names: Iterable[str], expected: Iterable[str], subject: st
     for name in names:
         normalized = name.replace('\\', '/').casefold()
         filename = normalized.rsplit('/', 1)[-1]
-        if filename == 'uv.exe' or (filename.startswith(('ffmpeg', 'ffprobe')) and filename.endswith('.exe')):
+        if filename in ('uv.exe', 'arknight_luma.dll') or (filename.startswith(('ffmpeg', 'ffprobe')) and filename.endswith('.exe')):
             found.append(normalized)
     required = sorted(name.casefold() for name in expected)
     if sorted(found) != required:

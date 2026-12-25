@@ -72,9 +72,208 @@ def build_clip_segments(pauses: list[dict[str, Any]], total_frames: int) -> list
     return clips
 
 
+def build_jitter_segments(report: Any, total_frames: int) -> list[dict[str, Any]]:
+    """将回正扫描报告转为可编辑回正区段列表（默认全部保留 mode='keep'）。"""
+    if report is None or total_frames <= 0:
+        return []
+    markers = getattr(report, "markers", None) or ()
+    ordered = sorted(markers, key=lambda m: (int(m.start), int(m.stop)))
+    out: list[dict[str, Any]] = []
+    for mark in ordered:
+        start = max(0, int(mark.start))
+        stop = min(int(total_frames), max(start, int(mark.stop)))
+        if stop <= start:
+            continue
+        review_txt = str(getattr(mark, "review", "") or "").strip()
+        out.append({
+            "id": len(out),
+            "start": start,
+            "stop": stop,
+            "end": stop - 1,
+            "frames": stop - start,
+            "mode": "keep",
+            "edit_source": "auto",
+            "note": "末尾未稳" if review_txt else "",
+        })
+    return out
+
+
+def copy_jitter_segments(jitters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """浅拷贝回正区段字典列表。"""
+    return [dict(s) for s in (jitters or ())]
+
+
+def find_linked_clip_for_jitter(
+    jseg: dict[str, Any],
+    clip_segments: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """查找与回正段左沿对齐的所属 clip 段（c['start'] == j['start'] 且回正落于 c 内）。"""
+    if not clip_segments:
+        return None
+    js = int(jseg["start"])
+    je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+    cid = jseg.get("clip_id")
+    if cid is not None:
+        for c in clip_segments:
+            if c.get("id") == cid and int(c["start"]) == js and je <= int(c["end"]) + 1:
+                return c
+    for c in clip_segments:
+        if int(c["start"]) == js and je <= int(c["end"]) + 1:
+            return c
+    return None
+
+
+def find_containing_clip_for_jitter(
+    jseg: dict[str, Any],
+    clip_segments: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """查找包含回正段的所属 clip 段（同时覆盖贴左沿与 0.2× 后落在 clip 中段的回正）。"""
+    if not clip_segments:
+        return None
+    linked = find_linked_clip_for_jitter(jseg, clip_segments)
+    if linked is not None:
+        return linked
+    js = int(jseg["start"])
+    je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+    for c in clip_segments:
+        if int(c["start"]) <= js and je <= int(c["end"]) + 1:
+            return c
+    return None
+
+
+def is_manual_jitter_edit(
+    jseg: dict[str, Any],
+    clip_segments: list[dict[str, Any]] | None = None,
+) -> bool:
+    """判断回正段是否存在用户手动编辑（含关联青色手柄越过回正区间的手拖裁剪）。"""
+    if jseg.get("edit_source") in MANUAL_EDIT_SOURCES:
+        return True
+    if not clip_segments or not jseg.get("clip_linked"):
+        return False
+    clip = find_linked_clip_for_jitter(jseg, clip_segments)
+    if clip is None or clip.get("edit_source") not in MANUAL_EDIT_SOURCES:
+        return False
+    je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+    c_end = int(clip["end"])
+    ki, ko = int(clip["keep_in"]), int(clip["keep_out"])
+    return ki > je or ko < min(je - 1, c_end) or (ki > ko and ko < c_end)
+
+
+def count_manual_jitter_edits(
+    jitter_segments: list[dict[str, Any]],
+    clip_segments: list[dict[str, Any]] | None = None,
+) -> int:
+    """统计用户手动编辑过的回正区段数（含关联青色手柄手拖裁剪）。"""
+    return sum(1 for seg in (jitter_segments or ()) if is_manual_jitter_edit(seg, clip_segments))
+
+
+def link_jitter_segments_to_clips(
+    jitter_segments: list[dict[str, Any]] | None,
+    clip_segments: list[dict[str, Any]] | None,
+) -> None:
+    """将紧贴 clip 左沿的回正段标记为 clip_linked，由青色手柄作为唯一删留边界。"""
+    if not jitter_segments:
+        return
+    for jseg in jitter_segments:
+        clip = find_linked_clip_for_jitter(jseg, clip_segments)
+        if clip is not None:
+            jseg["clip_linked"] = True
+            jseg["clip_id"] = int(clip["id"])
+        else:
+            jseg["clip_linked"] = False
+            jseg.pop("clip_id", None)
+
+
+def jitter_effective_state(
+    jseg: dict[str, Any],
+    clip_segments: list[dict[str, Any]] | None = None,
+) -> tuple[str, int, int]:
+    """返回回正段实际生效状态 (mode: 'keep'|'cut'|'partial', cut_frames, total_frames)。"""
+    js = int(jseg["start"])
+    je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+    total = max(0, je - js)
+    if total <= 0:
+        return ("keep", 0, 0)
+    if jseg.get("clip_linked"):
+        clip = find_linked_clip_for_jitter(jseg, clip_segments)
+    else:
+        if jseg.get("mode", "keep") == "cut":
+            return ("cut", total, total)
+        clip = find_containing_clip_for_jitter(jseg, clip_segments)
+    if clip is not None:
+        ki, ko = int(clip["keep_in"]), int(clip["keep_out"])
+        if ki > ko:
+            kept = 0
+        else:
+            kept = max(0, min(je, ko + 1) - max(js, ki))
+        cut = total - kept
+        if cut <= 0:
+            return ("keep", 0, total)
+        if cut >= total:
+            return ("cut", total, total)
+        return ("partial", cut, total)
+    if jseg.get("mode", "keep") == "cut":
+        return ("cut", total, total)
+    return ("keep", 0, total)
+
+
+def sync_clip_for_jitter_mode(
+    jseg: dict[str, Any],
+    mode: str,
+    clip_segments: list[dict[str, Any]] | None,
+) -> bool:
+    """回正切换裁剪/保留时同步推进或收回对应青色手柄（不改动 clip.edit_source）。"""
+    clip = find_linked_clip_for_jitter(jseg, clip_segments)
+    if clip is None:
+        return False
+    jseg["clip_linked"] = True
+    jseg["clip_id"] = int(clip["id"])
+    js = int(jseg["start"])
+    je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+    c_end = int(clip["end"])
+    old_ki, old_ko = int(clip["keep_in"]), int(clip["keep_out"])
+    if mode == "cut":
+        target_ki = min(je, c_end + 1)
+        if old_ki < target_ki:
+            clip["keep_in"] = target_ki
+            if target_ki > old_ko:
+                clip["keep_out"] = min(target_ki - 1, c_end)
+    else:
+        if old_ki > js:
+            clip["keep_in"] = js
+        min_ko = min(je - 1, c_end)
+        if int(clip["keep_out"]) < min_ko:
+            clip["keep_out"] = min_ko
+    return (int(clip["keep_in"]), int(clip["keep_out"])) != (old_ki, old_ko)
+
+
+def sync_jitters_for_clip(
+    clip: dict[str, Any],
+    jitter_segments: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """青色手柄移动后同步关联回正段的模式，返回受关联的回正段列表。"""
+    if not jitter_segments:
+        return []
+    cs = int(clip["start"])
+    ce = int(clip["end"])
+    matched: list[dict[str, Any]] = []
+    for jseg in jitter_segments:
+        js = int(jseg["start"])
+        je = int(jseg["stop"]) if "stop" in jseg else int(jseg["end"]) + 1
+        if js == cs and je <= ce + 1:
+            jseg["clip_linked"] = True
+            jseg["clip_id"] = int(clip["id"])
+            eff, _, _ = jitter_effective_state(jseg, [clip])
+            if eff in ("keep", "cut"):
+                jseg["mode"] = eff
+            matched.append(jseg)
+    return matched
+
+
 def compute_skip_segs(
     pause_segments: list[dict[str, Any]],
     clip_segments: list[dict[str, Any]],
+    jitter_segments: list[dict[str, Any]] | None = None,
 ) -> list[tuple[int, int]]:
     """计算预览跳过区间 [(start, end_exclusive), ...]。"""
     segs: list[tuple[int, int]] = []
@@ -108,6 +307,17 @@ def compute_skip_segs(
                 segs.append((st, ki))
             if ko < ed:
                 segs.append((ko + 1, ed + 1))
+    if jitter_segments:
+        has_clips = bool(clip_segments)
+        for s in jitter_segments:
+            if has_clips and s.get("clip_linked"):
+                continue
+            if s.get("mode", "keep") != "cut":
+                continue
+            st = max(0, int(s["start"]))
+            ed_ex = int(s["stop"]) if "stop" in s else int(s["end"]) + 1
+            if ed_ex > st:
+                segs.append((st, ed_ex))
     return segs
 
 
@@ -219,13 +429,20 @@ def build_valid_segments_for_export(
     clip_segments: list[dict[str, Any]],
     split_by_speed: bool,
     merge_pause: bool,
+    *,
+    cut_02: bool = False,
+    jitter_segments: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """生成分段独立导出的有效帧范围清单。"""
     import analyzer
 
+    del_kw: dict[str, Any] = {"cut_02": cut_02}
+    if jitter_segments:
+        del_kw["jitter_segments"] = jitter_segments
     to_del = analyzer.build_delete_set(
         total_frames, states, pause_segments, speed_segments,
         clip_segments, speedup_1x=False, speedup_02=False, speedup_02_factor=1,
+        **del_kw,
     )
     valid = ~to_del
     segs: list[dict[str, Any]] = []

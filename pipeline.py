@@ -26,6 +26,7 @@ import app_core
 import battle_scope
 import gpu_caps
 import matcher as matcher_mod
+import native_luma
 import pause_rules
 from frame_types import FRAME_TYPE_NORMAL, FRAME_TYPE_PAUSE
 from media_utils import ffmpeg_log_line, sanitize_cv_fps, sanitize_cv_total_frames
@@ -204,11 +205,22 @@ class OpenCvGraySource(GrayFrameSource):
         self._eof = False
         self._pending: list = []
         self._pool: ThreadPoolExecutor | None = None
+        self._region = None
+
+    def include_detail(self, region):
+        self._region = region
 
     def _prep(self, frame: np.ndarray) -> np.ndarray:
         pw, ph = self.proc_res
         small = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA)
-        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        if self._region is None:
+            return gray
+        x, y, w, h = self._region
+        packet = np.empty((max(h, ph), pw + w), dtype=np.uint8)
+        packet[:ph, :pw] = gray
+        packet[:h, pw:] = cv2.cvtColor(frame[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
+        return packet
 
     def read_batch(self, n: int, cancel_event=None) -> list[np.ndarray]:
         if self._pool is None:
@@ -353,6 +365,89 @@ class FfmpegGraySource(GrayFrameSource):
         self._eof = False
         self.decoded = 0
         self._probe_extra_frames = 0
+        self._packed_shape = None
+
+    def include_detail(self, region: tuple[int, int, int, int], *, native_luma=False) -> None:
+        """管道帧左上角是原模板图，右侧是原像素战场。"""
+        if self._proc is not None or not self.decode_to_eof or self._packed_shape is not None:
+            raise ValueError("须在全片解码前设置原尺寸区域")
+        x, y, w, h = region
+        pw, ph = self.proc_res
+        height = max(h, ph)
+        vf = self.cmd.index("-vf") + 1
+        prefix, sep, scale = self.cmd[vf].rpartition("scale=")
+        if not sep:
+            raise ValueError("缺少模板缩放滤镜")
+        # showinfo 在分流前记录原片时间。拼接只按显示序号，重复 PTS 也一进一出。
+        # R11 的地形参照用原 Y 平面；8-bit YUV/灰度零转换直通，RGB 源自动转亮度避免无 Y 平面报错。
+        native_y = (
+            "format=yuv420p|yuvj420p|yuv422p|yuvj422p|yuv444p|yuvj444p|nv12|nv21|gray,"
+            "extractplanes=y"
+        )
+        detail = native_y if native_luma else f"scale={w}:{h}:flags=area,format=gray"
+        self.cmd[vf] = (
+            f"{prefix}settb=1/1000,setpts=N,split[low][native];"
+            f"[low]scale={scale},pad={pw}:{height}[left];"
+            f"[native]crop={w}:{h}:{x}:{y}:exact=1,{detail},"
+            f"pad={w}:{height}[right];[left][right]hstack"
+        )
+        if "-enc_time_base:v" in self.cmd:
+            self.cmd[self.cmd.index("-enc_time_base:v") + 1] = "filter"
+        else:
+            self.cmd[-1:-1] = ["-enc_time_base:v", "filter"]
+        self.cmd[1:1] = ["-filter_threads", "2"]
+        self.cmd[-1:-1] = ["-threads:v", "1"]
+        self._packed_shape = (height, pw + w)
+        self.bpf = height * (pw + w)
+        self._q = queue.Queue(maxsize=max(2, min(self._q.maxsize, (64 << 20) // self.bpf)))
+
+    def detail_clock(self, start, end, cancel_event):
+        """原片 PTS 在 split 之前取得。最后一批允许读线程已经完成时钟封装。"""
+        if self._source_timeline is not None:
+            tb = self._source_timeline.time_base
+            return tb.denominator, [p * tb.numerator for p in self._source_timeline.pts[start:end]]
+        deadline = time.monotonic() + 5
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AnalysisCancelled()
+            if self._error:
+                raise RuntimeError(f"FFmpeg 解码失败: {self._error}")
+            if self._clock_bad:
+                break
+            pts = self._clock_pts
+            if len(pts) >= end and self._clock_tb is not None:
+                return self._clock_tb.denominator, pts[start:end]
+            clock = self.decoded_video_clock
+            if clock is not None and len(clock["pts"]) >= end:
+                return clock["timescale"], clock["pts"][start:end]
+            if self._eof or time.monotonic() >= deadline:
+                break
+            # stderr 的 showinfo 和 stdout 的原始画面由不同线程读取。
+            time.sleep(.001)
+        raise RuntimeError("抖动标记缺少原片显示时间戳，请关闭标记后重试")
+
+    def select_windows(self, spans: list[tuple[int, int]], total: int) -> range | list[int]:
+        """原尺寸二次分析只传回所需帧。保留定期进度帧、末帧及超出预期的所有帧以校验长度。"""
+        if (self._proc is not None or self._capture_video_clock or self._source_timeline
+                or not self.decode_to_eof or total < 1):
+            raise ValueError("只能对未启动的普通全片解码器选择窗口")
+        expr = ["not(mod(n,300))", f"gte(n,{total - 1})"]
+        for a, b in spans:
+            if not 0 <= a <= b <= total:
+                raise ValueError("原片分析窗口越界")
+            if a < b:
+                expr.append(f"between(n,{a},{b - 1})")
+        select = "select='" + "+".join(expr) + "',"
+        # Windows 命令行有长度限制，长清单直接顺读全片。
+        if len(select) + sum(map(len, self.cmd)) > 24000:
+            return range(total)
+        vf = self.cmd.index("-vf") + 1
+        self.cmd[vf] = select + self.cmd[vf]
+        indices = set(range(0, total, 300))
+        indices.add(total - 1)
+        for a, b in spans:
+            indices.update(range(a, b))
+        return sorted(indices)
 
     def start(self) -> None:
         self.decoded_video_clock = None
@@ -570,12 +665,17 @@ class FfmpegGraySource(GrayFrameSource):
         bpf = self.bpf
         try:
             while not self._stop.is_set():
-                buf = bytearray()
-                while len(buf) < bpf:
-                    chunk = proc.stdout.read(bpf - len(buf))
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
+                if self._packed_shape:
+                    # 大帧直接读到独立数组，交接后不复用其存储。
+                    raw = np.empty(bpf, dtype=np.uint8)
+                    buf = raw[:proc.stdout.readinto(raw)]
+                else:
+                    buf = bytearray()
+                    while len(buf) < bpf:
+                        chunk = proc.stdout.read(bpf - len(buf))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
                 if len(buf) == 0:
                     if not self._stop.is_set():
                         try:
@@ -627,8 +727,11 @@ class FfmpegGraySource(GrayFrameSource):
                 ):
                     self._probe_extra_frames += 1
                     continue
-                arr = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(
-                    (self.proc_res[1], self.proc_res[0])).copy()
+                if self._packed_shape:
+                    arr = buf.reshape(self._packed_shape)
+                else:
+                    arr = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(
+                        (self.proc_res[1], self.proc_res[0])).copy()
                 while not self._stop.is_set():
                     try:
                         self._q.put(arr, timeout=0.5)
@@ -720,14 +823,41 @@ class FfmpegGraySource(GrayFrameSource):
                 app_core.warn(f"关闭 FFmpeg stderr 临时文件失败: {exc}", "pipeline")
 
 
+def _validate_source_container_extent(video_path: str) -> None:
+    """前置轻量容器边界校验，在 FFmpeg / 进程内分析解码前拦截截断的 MP4/MKV/AVI/TS。"""
+    if not video_path or not os.path.isfile(video_path):
+        return
+    from exporter.probe import _check_container_extent
+
+    try:
+        _check_container_extent(video_path)
+    except ValueError as exc:
+        raise RuntimeError(f"视频文件可能已截断或损坏: {exc}") from exc
+
+
 def make_source(video_path: str, proc_res: tuple, backend_key: str,
                 n_threads: int = 4, ffmpeg_path: str | None = None,
                 total: int | None = None, decode_to_eof: bool = False,
                 strict_stderr: bool | None = None,
                 source_timeline: battle_scope.VideoTimeline | None = None,
-                capture_video_clock: bool = False) -> GrayFrameSource:
+                capture_video_clock: bool = False,
+                allow_native_luma: bool = False) -> GrayFrameSource:
     if backend_key == DECODE_BACKEND_OPENCV:
         return OpenCvGraySource(video_path, proc_res, n_threads=n_threads)
+    _validate_source_container_extent(video_path)
+    if (
+        allow_native_luma
+        and backend_key == DECODE_BACKEND_FFMPEG_SW
+        and decode_to_eof
+        and source_timeline is None
+        and not strict_stderr
+        and tuple(proc_res) == (native_luma.LUMA_W, native_luma.LUMA_H)
+    ):
+        native_src = native_luma.try_open_source(
+            video_path, proc_res, total=total, cancel_exc_cls=AnalysisCancelled,
+        )
+        if native_src is not None:
+            return native_src
     return FfmpegGraySource(video_path, proc_res, backend_key,
                             ffmpeg_path=ffmpeg_path, total=total, decode_to_eof=decode_to_eof,
                             strict_stderr=strict_stderr,
@@ -914,6 +1044,7 @@ def analyze_video_with_context(
     profile=None,
     *, confirmed_battle_ranges=None, on_source_timeline=None, auto_16x9: bool | None = None,
     cancel_event=None, capture_video_clock: bool = False, on_video_clock=None,
+    detail_observer=None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """分析整片；支持已确认战斗区间（D-022）与标准 16:9 零延迟单趟因果状态机（D-025/D-028）。"""
     if cancel_event is not None and cancel_event.is_set():
@@ -989,11 +1120,28 @@ def analyze_video_with_context(
                                  backend=chosen, skip_identical=skip_identical,
                                  n_threads=n_threads)
 
+    native_luma_req = getattr(detail_observer, "native_luma", False) is True
+    allow_native_inproc = (
+        edges is None
+        and source_timeline is None
+        and use_auto_16x9
+        and tuple(proc_res) == (native_luma.LUMA_W, native_luma.LUMA_H)
+        and (
+            detail_observer is None
+            or (
+                native_luma_req
+                and type(detail_observer).__name__ == "Stream"
+                and type(detail_observer).__module__ == "jitter_r11"
+                and "observe" not in getattr(detail_observer, "__dict__", {})
+            )
+        )
+    )
     src = make_source(video_path, proc_res, backend_key, n_threads=n_threads,
                       ffmpeg_path=ffmpeg_path, decode_to_eof=True,
                       strict_stderr=edges is not None,
                       source_timeline=source_timeline,
-                      capture_video_clock=bool(capture_video_clock))
+                      capture_video_clock=bool(capture_video_clock or native_luma_req),
+                      allow_native_luma=allow_native_inproc)
     total_alloc = max(0, int(src.total or 0))
     use_dynamic = total_alloc <= 0 or edges is not None or use_auto_16x9
     states = np.zeros(0 if use_dynamic else total_alloc, dtype=np.int8)
@@ -1029,67 +1177,129 @@ def analyze_video_with_context(
     prev_gray: np.ndarray | None = None
     last_gray: np.ndarray | None = None
     t_start = time.perf_counter()
-    supports_cancel = isinstance(src, (OpenCvGraySource, FfmpegGraySource))
+    is_native = isinstance(src, native_luma.NativeLumaSource)
+    supports_cancel = isinstance(src, (OpenCvGraySource, FfmpegGraySource, native_luma.NativeLumaSource))
     try:
+        if detail_observer is not None:
+            region = detail_observer.region
+            # 模板以整批拼图匹配，改变批边界会让浮点分数跨过阈值。只限制预读。
+            if native_luma_req:
+                if not isinstance(src, (FfmpegGraySource, native_luma.NativeLumaSource)):
+                    raise RuntimeError("原始亮度抖动标记需要 FFmpeg 软件解码后端")
+                src.include_detail(region, native_luma=True)
+            else:
+                src.include_detail(region)
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise AnalysisCancelled()
-            batch = (src.read_batch(batch_size, cancel_event=cancel_event)
-                     if supports_cancel else src.read_batch(batch_size))
-            if not batch:
-                break
-            batch_arr = np.stack(batch) if len(batch) > 1 else batch[0][None, ...]
-            d = batch_diffs(batch_arr, prev_gray)
-            if fsm is not None:
+            if is_native:
+                batch_arr = src.read_batch_array(batch_size, cancel_event=cancel_event)
+                n_cur = int(batch_arr.shape[0])
+                if n_cur == 0:
+                    break
+                d = src.batch_diffs(batch_arr, prev_gray)
                 sc = matcher.score_batch(batch_arr)
                 fb = matcher_mod.classify_speed_from_scores(sc, compiled.has, thresholds)
                 emitted = fsm.push_batch(
                     sc['battle_triangle'], sc['battle_bars'], sc['pause'], fb,
                 )
-                for i in range(len(batch)):
-                    _record(idx + i, batch[i], float(d[i]),
-                            prev_gray if i == 0 else batch[i - 1], int(emitted[i]))
+                for i in range(n_cur):
+                    _record(idx + i, batch_arr[i], float(d[i]),
+                            prev_gray if i == 0 else batch_arr[i - 1], int(emitted[i]))
+                if detail_observer is not None:
+                    src.dispatch_detail(detail_observer, emitted, cancel_event=cancel_event)
+                prev_gray = batch_arr[-1].copy()
+                last_gray = prev_gray
+                idx += n_cur
             else:
-                if edges is None:
-                    st = matcher.classify(batch_arr)
+                batch = (src.read_batch(batch_size, cancel_event=cancel_event)
+                         if supports_cancel else src.read_batch(batch_size))
+                if not batch:
+                    break
+                if detail_observer is not None:
+                    packets = batch
+                    pw, ph = proc_res
+                    batch = [item[:ph, :pw].copy() for item in packets]
+                batch_arr = np.stack(batch) if len(batch) > 1 else batch[0][None, ...]
+                d = batch_diffs(batch_arr, prev_gray)
+                if fsm is not None:
+                    sc = matcher.score_batch(batch_arr)
+                    fb = matcher_mod.classify_speed_from_scores(sc, compiled.has, thresholds)
+                    emitted = fsm.push_batch(
+                        sc['battle_triangle'], sc['battle_bars'], sc['pause'], fb,
+                    )
+                    for i in range(len(batch)):
+                        _record(idx + i, batch[i], float(d[i]),
+                                prev_gray if i == 0 else batch[i - 1], int(emitted[i]))
                 else:
-                    # Only the normal-battle spans enter the matcher. Use these same states for boundaries.
-                    inside = np.searchsorted(edges, np.arange(idx, idx + len(batch)), side='right') % 2 == 1
-                    st = np.full(len(batch), FRAME_TYPE_NORMAL, dtype=np.int8)
-                    if inside.any():
-                        st[inside] = matcher.classify(batch_arr[inside])
-                for i in range(len(batch)):
-                    _record(idx + i, batch[i], float(d[i]),
-                            prev_gray if i == 0 else batch[i - 1], int(st[i]))
-            prev_gray = batch[-1]
-            last_gray = batch[-1]
-            idx += len(batch)
+                    if edges is None:
+                        st = matcher.classify(batch_arr)
+                    else:
+                        # Only the normal-battle spans enter the matcher. Use these same states for boundaries.
+                        inside = np.searchsorted(edges, np.arange(idx, idx + len(batch)), side='right') % 2 == 1
+                        st = np.full(len(batch), FRAME_TYPE_NORMAL, dtype=np.int8)
+                        if inside.any():
+                            st[inside] = matcher.classify(batch_arr[inside])
+                    for i in range(len(batch)):
+                        _record(idx + i, batch[i], float(d[i]),
+                                prev_gray if i == 0 else batch[i - 1], int(st[i]))
+                if detail_observer is not None:
+                    if native_luma_req:
+                        detail_observer.timescale, ticks = src.detail_clock(idx, idx + len(packets), cancel_event)
+                    for i, packet in enumerate(packets):
+                        state = states_list[idx+i] if use_dynamic else int(states[idx+i])
+                        field = packet[:region[3], pw:]
+                        if native_luma_req:
+                            detail_observer.observe(idx+i, field, state, ticks[i])
+                        else:
+                            detail_observer.observe(idx+i, field, state)
+                    del field
+                    del packets, packet
+                prev_gray = batch[-1]
+                last_gray = batch[-1]
+                idx += len(batch)
 
             if progress_cb:
                 # 二次扫片已不需要，解码+匹配就是全部工作量，进度直接走到 100%
                 denom = max(1, total_alloc if total_alloc > 0 else idx)
                 progress_cb(min(1.0, idx / denom))
+
+        if idx == 0:
+            raise RuntimeError("未能从视频读取任何有效帧")
+        if edges is not None and edges[-1] > idx:
+            raise ValueError(f'战斗范围终点 {edges[-1]} 超过实际解码帧数 {idx}')
+        if detail_observer is not None:
+            if is_native:
+                src.finish_detail(detail_observer)
+            if native_luma_req and source_timeline is None and src.decoded_video_clock is None:
+                raise RuntimeError("抖动标记与原片时间戳未对齐，请关闭标记后重试")
+            detail_observer.finish(idx)
+    except BaseException:
+        if detail_observer is not None and is_native:
+            detail_observer.close()
+        raise
     finally:
         src.close()
 
-    if idx == 0:
-        raise RuntimeError("未能从视频读取任何有效帧")
-    if edges is not None and edges[-1] > idx:
-        raise ValueError(f'战斗范围终点 {edges[-1]} 超过实际解码帧数 {idx}')
     elapsed = max(1e-6, time.perf_counter() - t_start)
     if on_stats:
         try:
-            on_stats({
+            stats_payload = {
                 "decode_backend": backend_key,
                 "match_backend": chosen,
                 "auto_16x9": use_auto_16x9,
+                "jitter_inline": detail_observer is not None,
+                "native_inproc": is_native,
                 "frames": idx,
                 "seconds": elapsed,
                 "ms_per_frame": elapsed * 1000.0 / max(1, idx),
                 "match_ms_per_frame": matcher.ms_per_frame,
                 "skip_ratio": matcher.skip_ratio(),
                 "matcher_stats": dict(matcher.stats),
-            })
+            }
+            if is_native and src.store_counts:
+                stats_payload["native_store"] = dict(src.store_counts)
+            on_stats(stats_payload)
         except Exception:
             pass
 

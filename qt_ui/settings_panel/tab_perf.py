@@ -11,9 +11,11 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QHBoxLayout,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -25,11 +27,13 @@ from qt_ui.theme import ToggleSwitch, apply_dwm_dark_titlebar, style_combo_popup
 
 from .helpers import (
     _compact_combo,
+    _default_cpu_threads,
     _mk_card,
     _mk_form_row,
     _mk_hline,
     _mk_label,
     _mk_sec_header,
+    _mk_spin_82,
     _mk_toggle_row,
     _resolve_hook,
 )
@@ -50,6 +54,36 @@ class _PerfTabMixin:
         self.probe_btn.clicked.connect(lambda: self._detect_gpu_encoder(force=True))
         cap_lay.addWidget(self.probe_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         lay.addWidget(cap_card)
+
+        lay.addWidget(_mk_sec_header("FFmpeg", content))
+        ff_card, ff_lay = _mk_card(content, (10, 7, 10, 7))
+        ff_lay.setSpacing(5)
+        ff_row = QHBoxLayout()
+        ff_row.setSpacing(6)
+        ff_row.addWidget(_mk_label("路径", muted=True))
+        self.ffmpeg_path_edit = QLineEdit("auto")
+        self.ffmpeg_path_edit.setMinimumWidth(60)
+        self.ffmpeg_path_edit.textChanged.connect(self._on_ffmpeg_text_changed)
+        ff_row.addWidget(self.ffmpeg_path_edit, 1)
+        self.browse_ffmpeg_btn = QPushButton("浏览…")
+        self.browse_ffmpeg_btn.setProperty("role", "subtle")
+        self.browse_ffmpeg_btn.clicked.connect(self._browse_ffmpeg)
+        ff_row.addWidget(self.browse_ffmpeg_btn)
+        ff_lay.addLayout(ff_row)
+        ff_lay.addWidget(_mk_hline())
+
+        self.ffmpeg_resolved_lbl = _mk_label("", wrap=True, monospace=True)
+        ff_lay.addWidget(self.ffmpeg_resolved_lbl)
+        self.ffmpeg_caps_lbl = _mk_label("版本：待探测… | 硬解 - | 硬编 - | 软编 -", muted=True, wrap=True)
+        ff_lay.addWidget(self.ffmpeg_caps_lbl)
+        self.ffmpeg_hint_lbl = _mk_label(
+            "规则：auto 优先程序目录内置版，其次系统 PATH；手动更换请选带硬件编解码的版本。",
+            dim=True,
+            wrap=True,
+        )
+        ff_lay.addWidget(self.ffmpeg_hint_lbl)
+        self._refresh_ffmpeg_resolved()
+        lay.addWidget(ff_card)
 
         lay.addWidget(_mk_sec_header("解码与匹配后端", content))
         dec_card, dec_lay = _mk_card(content, (6, 6, 6, 6))
@@ -72,6 +106,29 @@ class _PerfTabMixin:
         self.skip_identical_chk = ToggleSwitch("静止帧跳过（完全相同帧复用上一帧，等价）")
         self.skip_identical_chk.setChecked(True)
         dec_lay.addWidget(_mk_toggle_row("静止帧跳过（完全相同帧复用上一帧，等价）", self.skip_identical_chk))
+
+        self.batch_size_spin = _mk_spin_82(QSpinBox())
+        self.batch_size_spin.setRange(1, 512)
+        self.batch_size_spin.setValue(128)
+        self.proc_w_spin = _mk_spin_82(QSpinBox())
+        self.proc_w_spin.setRange(100, 1920)
+        self.proc_w_spin.setValue(400)
+        self.proc_h_spin = _mk_spin_82(QSpinBox())
+        self.proc_h_spin.setRange(100, 1080)
+        self.proc_h_spin.setValue(225)
+        self.threads_spin = _mk_spin_82(QSpinBox())
+        self.threads_spin.setRange(1, 64)
+        self.threads_spin.setValue(
+            _resolve_hook("_default_cpu_threads", _default_cpu_threads, "qt_ui.settings_panel.helpers")()
+        )
+        for txt, sp in (
+            ("批处理大小", self.batch_size_spin),
+            ("处理宽度", self.proc_w_spin),
+            ("处理高度", self.proc_h_spin),
+            ("线程数", self.threads_spin),
+        ):
+            dec_lay.addWidget(_mk_hline())
+            dec_lay.addWidget(_mk_form_row(txt, sp))
         lay.addWidget(dec_card)
 
         evt_hdr = QHBoxLayout()

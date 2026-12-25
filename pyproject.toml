@@ -1,6 +1,6 @@
 [project]
 name = "arknight-auto-editing"
-version = "2.1.0"
+version = "2.2.0"
 description = "明日方舟剪辑工具"
 requires-python = ">=3.10"
 dependencies = [

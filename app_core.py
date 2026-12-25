@@ -18,7 +18,7 @@ from collections import deque
 
 _ENV_HOME = "ARKNIGHT_AUTO_EDITING_HOME"
 _APP_DIR_NAME = "arknight-auto-editing"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 APP_DISPLAY_NAME = "明日方舟剪辑工具"
 
 CONFIG_FILE = "config.json"

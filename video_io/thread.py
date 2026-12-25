@@ -21,7 +21,12 @@ from frame_types import FRAME_TYPE_0_2X, FRAME_TYPE_1X
 from media_utils import protected_video_read, sanitize_cv_fps, sanitize_cv_total_frames, video_start_offset_sec
 from source_guard import SourceGuardError, protect_source
 
-from .audio import AudioProbeInfo, PreviewAudioController
+from .audio import (
+    AUDIO_FAST_SKIP_MAX_SEC,
+    AUDIO_FAST_SKIP_MIN_SEC,
+    AudioProbeInfo,
+    PreviewAudioController,
+)
 from .common import (
     CMD_PLAY,
     CMD_QUIT,
@@ -61,12 +66,12 @@ class VideoIOThread(threading.Thread):
 
     _GRAB_SEEK_THRESHOLD = 30  # 跨度超过此值改用 seek，避免长跨度 grab 阻塞
     _SCOPE_SCAN_LIMIT = 120
-    _PREFETCH_MIN_SPAN = 30
+    _PREFETCH_MIN_SPAN = 8
     _PREFETCH_BASE_FRAMES = 3
-    _PREFETCH_MAX_FRAMES = 30
+    _PREFETCH_MAX_FRAMES = 48
     _PREFETCH_MAX_BYTES = 128 * 1024 * 1024
-    _PREFETCH_ISLAND_MAX = 35
-    _PREFETCH_SAFETY_MARGIN_S = 0.15
+    _PREFETCH_ISLAND_MAX = 40
+    _PREFETCH_SAFETY_MARGIN_S = 0.06
 
     _merge_skip_segs = staticmethod(_merge_skip_segs)
 
@@ -197,6 +202,10 @@ class VideoIOThread(threading.Thread):
         self._prefetch_ready_key: tuple | None = None
         self._prefetch_ready_next_pos: int | None = None
         self._prefetch_failed_key: tuple | None = None
+        self._prefetch_work_started_at: float = 0.0
+        self._prefetch_work_cold_open: bool = False
+        self._prefetch_est_seek_s: float = 0.16
+        self._prefetch_est_grab_per_f: float = 0.0012
         self._prefetch_release_req = False
         self._prefetch_exit_req = False
         self._standby_cap = None
@@ -1007,51 +1016,119 @@ class VideoIOThread(threading.Thread):
             except (cv2.error, OSError, RuntimeError) as exc:
                 app_core.warn(f"预读残留副句柄释放异常: {exc}", "video_io")
 
-    def _try_take_prefetch(self, target_idx: int, canvas_wh: tuple) -> bool:
+    def _swap_ready_prefetch_locked(self, target_idx: int) -> None:
+        new_cap = self._standby_cap
+        new_pos = self._prefetch_ready_next_pos
+        new_grabbed = self._standby_grabbed_pos
+        ready_frames = self._prefetch_ready_frames
+        old_cap = self._cap
+        old_pos = self._cap_pos
+        old_grabbed = self._grabbed_pos
+
+        self._cap = new_cap
+        self._cap_released = False
+        self._cap_pos = new_pos
+        self._grabbed_pos = new_grabbed
+        self._cap_desynced = False
+        self._seek_cancelled = False
+        self._seek_failed = False
+        self._prefetched_frames = deque(ready_frames)
+        self._cur = target_idx
+
+        self._standby_cap = old_cap
+        self._standby_pos = old_pos
+        self._standby_grabbed_pos = old_grabbed
+        self._prefetch_ready_frames = ()
+        self._prefetch_ready_key = None
+        self._prefetch_ready_next_pos = None
+        self._prefetch_active_key = None
+        self._prefetch_state = _PREFETCH_IDLE
+        self._prefetch_cond.notify_all()
+
+    def _try_take_prefetch(
+        self,
+        target_idx: int,
+        canvas_wh: tuple,
+        *,
+        jump_span: int = 0,
+        on_wait=None,
+    ) -> bool:
         if (
             not getattr(self, "_enable_prefetch", False)
             or self._source_timeline is not None
             or getattr(self, "_cap_released", False)
         ):
             return False
+        wait_budget = 0.0
         with self._prefetch_lock:
+            want_key = (self._prefetch_gen, target_idx, canvas_wh)
             if (
-                self._prefetch_state != _PREFETCH_READY
-                or self._prefetch_ready_key != (self._prefetch_gen, target_idx, canvas_wh)
+                self._prefetch_state == _PREFETCH_READY
+                and self._prefetch_ready_key == want_key
+                and self._standby_cap is not None
+                and self._prefetch_ready_frames
+            ):
+                self._swap_ready_prefetch_locked(target_idx)
+                return True
+            if (
+                jump_span > 0
+                and self._prefetch_state == _PREFETCH_WORKING
+                and self._prefetch_active_key == want_key
+                and self._prefetch_pending is None
+                and self.cmd_q.empty()
+            ):
+                est_seek = float(getattr(self, "_prefetch_est_seek_s", 0.16))
+                est_grab = float(getattr(self, "_prefetch_est_grab_per_f", 0.0012))
+                direct_cost = (
+                    jump_span * est_grab
+                    if jump_span <= self._grab_seek_threshold
+                    else est_seek
+                )
+                cold_open = bool(getattr(self, "_prefetch_work_cold_open", False))
+                cold_pen = 0.045 if cold_open else 0.0
+                work_total = cold_pen + est_seek + 0.010
+                elapsed = max(0.0, time.perf_counter() - float(getattr(self, "_prefetch_work_started_at", 0.0)))
+                est_rem = max(0.0, work_total - elapsed)
+                if jump_span > self._grab_seek_threshold and not cold_open:
+                    wait_budget = min(0.16, max(0.06, est_seek * 1.1))
+                elif est_rem < direct_cost * 0.90:
+                    wait_budget = min(0.16, max(0.045, est_rem * 1.5))
+        if wait_budget <= 0.0:
+            return False
+        if callable(on_wait) and self.cmd_q.empty():
+            on_wait()
+        with self._prefetch_lock:
+            want_key = (self._prefetch_gen, target_idx, canvas_wh)
+            deadline = time.perf_counter() + wait_budget
+            while (
+                self._prefetch_state == _PREFETCH_WORKING
+                and self._prefetch_active_key == want_key
+                and self._prefetch_pending is None
+                and self.cmd_q.empty()
+            ):
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    break
+                self._prefetch_cond.wait(timeout=min(0.01, rem))
+            if (
+                not self.cmd_q.empty()
+                or self._prefetch_state != _PREFETCH_READY
+                or self._prefetch_ready_key != want_key
                 or self._standby_cap is None
                 or not self._prefetch_ready_frames
             ):
                 return False
-            new_cap = self._standby_cap
-            new_pos = self._prefetch_ready_next_pos
-            new_grabbed = self._standby_grabbed_pos
-            ready_frames = self._prefetch_ready_frames
-            old_cap = self._cap
-            old_pos = self._cap_pos
-            old_grabbed = self._grabbed_pos
-
-            self._cap = new_cap
-            self._cap_released = False
-            self._cap_pos = new_pos
-            self._grabbed_pos = new_grabbed
-            self._cap_desynced = False
-            self._seek_cancelled = False
-            self._seek_failed = False
-            self._prefetched_frames = deque(ready_frames)
-            self._cur = target_idx
-
-            self._standby_cap = old_cap
-            self._standby_pos = old_pos
-            self._standby_grabbed_pos = old_grabbed
-            self._prefetch_ready_frames = ()
-            self._prefetch_ready_key = None
-            self._prefetch_ready_next_pos = None
-            self._prefetch_active_key = None
-            self._prefetch_state = _PREFETCH_IDLE
-            self._prefetch_cond.notify_all()
+            self._swap_ready_prefetch_locked(target_idx)
         return True
 
-    def _jump_via_prefetch(self, target_idx: int, canvas_wh: tuple) -> bool:
+    def _jump_via_prefetch(
+        self,
+        target_idx: int,
+        canvas_wh: tuple,
+        *,
+        jump_span: int = 0,
+        on_wait=None,
+    ) -> bool:
         if (
             not getattr(self, "_enable_prefetch", False)
             or self._source_timeline is not None
@@ -1064,7 +1141,7 @@ class VideoIOThread(threading.Thread):
             self._cur = target_idx
             return True
         self._prefetched_frames.clear()
-        return self._try_take_prefetch(target_idx, canvas_wh)
+        return self._try_take_prefetch(target_idx, canvas_wh, jump_span=jump_span, on_wait=on_wait)
 
     def _find_prefetch_target(self, scan_from: int, limit: int, cap_pos: int):
         merged = self._merged_skip_segs
@@ -1236,12 +1313,49 @@ class VideoIOThread(threading.Thread):
                         jumped_pause = True
                         self._audio_needs_reanchor = True
                         self._next_deadline = None
-                        if not (self._source_timeline is None and self._jump_via_prefetch(jumped, canvas_wh)):
-                            audio = getattr(self, "_audio", None)
-                            stop_keep = getattr(audio, "stop_active_keep_prewarm", None)
-                            if callable(stop_keep):
-                                stop_keep()
-                            self._grab_n(jumped - self._cur)
+                        jump_span = jumped - self._cur
+                        audio_silenced = [False]
+
+                        def _silence_pause_audio() -> None:
+                            if audio_silenced[0]:
+                                return
+                            audio_silenced[0] = True
+                            audio_ref = getattr(self, "_audio", None)
+                            prepared = False
+                            if (
+                                self._source_timeline is None
+                                and preview_step == 1
+                                and speed_mult == 1.0
+                                and jumped < self.total
+                                and _speed_step(
+                                    jumped,
+                                    pp['speed_segs'],
+                                    pp['speedup_1x'],
+                                    pp['speedup_02'],
+                                    pp['speedup_02_factor'],
+                                ) == 1
+                            ):
+                                prep_fn = getattr(audio_ref, "prepare_fast_skip", None)
+                                if callable(prep_fn):
+                                    prepared = bool(prep_fn(self._frame_media_sec(jumped)))
+                            if not prepared:
+                                stop_keep = getattr(audio_ref, "stop_active_keep_prewarm", None)
+                                if callable(stop_keep):
+                                    stop_keep()
+
+                        if not (
+                            self._source_timeline is None
+                            and self._jump_via_prefetch(
+                                jumped,
+                                canvas_wh,
+                                jump_span=jump_span,
+                                on_wait=_silence_pause_audio,
+                            )
+                        ):
+                            if not self.cmd_q.empty():
+                                continue
+                            _silence_pause_audio()
+                            self._grab_n(jump_span)
                             if self._source_timeline is None:
                                 self._flush_frame_q()
                         try:
@@ -1282,12 +1396,27 @@ class VideoIOThread(threading.Thread):
                         continue
                     self._audio_needs_reanchor = True
                     self._next_deadline = None
-                    used_pf = self._source_timeline is None and self._jump_via_prefetch(aligned_pos, canvas_wh)
-                    if not used_pf:
-                        audio = getattr(self, "_audio", None)
-                        stop_keep = getattr(audio, "stop_active_keep_prewarm", None)
+                    step2_silenced = [False]
+
+                    def _silence_step2_audio() -> None:
+                        if step2_silenced[0]:
+                            return
+                        step2_silenced[0] = True
+                        audio_ref = getattr(self, "_audio", None)
+                        stop_keep = getattr(audio_ref, "stop_active_keep_prewarm", None)
                         if callable(stop_keep):
                             stop_keep()
+
+                    used_pf = self._source_timeline is None and self._jump_via_prefetch(
+                        aligned_pos,
+                        canvas_wh,
+                        jump_span=aligned_pos - self._cur,
+                        on_wait=_silence_step2_audio,
+                    )
+                    if not used_pf:
+                        if not self.cmd_q.empty():
+                            continue
+                        _silence_step2_audio()
                         self._grab_n(aligned_pos - self._cur)
                         if self._cur < aligned_pos:
                             try:
@@ -1431,22 +1560,33 @@ class VideoIOThread(threading.Thread):
                     prewarm_dispatched = False
                     if effective_1x and skip_trim and self._merged_skip_segs:
                         nxt_i = bisect_right(self._merged_skip_starts, read_pos)
-                        if nxt_i < len(self._merged_skip_segs):
-                            nxt_ti, nxt_to = self._merged_skip_segs[nxt_i]
-                            if (
-                                nxt_to < self.total
-                                and 0 <= (nxt_ti - read_pos) <= max(12, int(round(self._safe_fps * 2.0)))
-                            ):
-                                nxt_s_step, _ = _speed_step_with_end(
-                                    nxt_to,
-                                    pp['speed_segs'],
-                                    pp['speedup_1x'],
-                                    pp['speedup_02'],
-                                    pp['speedup_02_factor'],
-                                )
-                                if nxt_s_step == 1:
-                                    audio.prewarm_for(nxt_to, self._frame_media_sec(nxt_to))
-                                    prewarm_dispatched = True
+                        lookahead_f = max(12, int(round(self._safe_fps * 2.0)))
+                        can_fast_skip = bool(getattr(audio, "has_active_fast_skip_stream", False))
+                        fast_limit_s = max(0.0, AUDIO_FAST_SKIP_MAX_SEC - 0.5)
+                        skipped_acc = 0
+                        for cand_i in range(nxt_i, len(self._merged_skip_segs)):
+                            nxt_ti, nxt_to = self._merged_skip_segs[cand_i]
+                            if (nxt_ti - read_pos - skipped_acc) > lookahead_f:
+                                break
+                            if nxt_to >= self.total or nxt_ti < read_pos:
+                                break
+                            nxt_to_sec = self._frame_media_sec(nxt_to)
+                            if can_fast_skip:
+                                nxt_ti_sec = self._frame_media_sec(nxt_ti)
+                                if AUDIO_FAST_SKIP_MIN_SEC <= (nxt_to_sec - nxt_ti_sec) <= fast_limit_s:
+                                    skipped_acc += nxt_to - nxt_ti
+                                    continue
+                            nxt_s_step, _ = _speed_step_with_end(
+                                nxt_to,
+                                pp['speed_segs'],
+                                pp['speedup_1x'],
+                                pp['speedup_02'],
+                                pp['speedup_02_factor'],
+                            )
+                            if nxt_s_step == 1:
+                                audio.prewarm_for(nxt_to, nxt_to_sec)
+                                prewarm_dispatched = True
+                            break
                     if not prewarm_dispatched and hasattr(audio, "clear_prewarm"):
                         audio.clear_prewarm()
 
@@ -1473,7 +1613,12 @@ class VideoIOThread(threading.Thread):
                             step4_jumped = True
                             pts_end_pos = max(read_pos + 1, hit_pause_start)
                         if step4_jumped:
-                            if not (self._source_timeline is None and self._jump_via_prefetch(landed, canvas_wh)):
+                            if not (
+                                self._source_timeline is None
+                                and self._jump_via_prefetch(landed, canvas_wh, jump_span=landed - self._cur)
+                            ):
+                                if not self.cmd_q.empty():
+                                    continue
                                 self._grab_n(landed - self._cur)
                                 if self._source_timeline is None:
                                     self._flush_frame_q()

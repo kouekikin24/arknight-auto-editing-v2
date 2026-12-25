@@ -35,10 +35,13 @@ class _ShortcutsMixin:
         r.bind("step_next", lambda: self._step_single(+1))
         r.bind("jump_prev_pause", self.jump_prev_pause)
         r.bind("jump_next_pause", self.jump_next_pause)
+        r.bind("jump_prev_jitter", self.jump_prev_jitter)
+        r.bind("jump_next_jitter", self.jump_next_jitter)
         r.bind("timeline_zoom_in", self.timeline.zoom_in)
         r.bind("timeline_zoom_out", self.timeline.zoom_out)
         r.bind("timeline_zoom_reset", self.timeline.zoom_reset)
         r.bind("pause_cycle", lambda: self._trigger_pause_cmd("cycle"))
+        r.bind("jitter_toggle", lambda: self._trigger_jitter_cmd())
         r.bind("pause_keep", lambda: self._trigger_pause_cmd("keep"))
         r.bind("pause_auto", lambda: self._trigger_pause_cmd("auto"))
         r.bind("pause_all", lambda: self._trigger_pause_cmd("all"))
@@ -57,10 +60,7 @@ class _ShortcutsMixin:
                 "wheelHighlight", "pause" if self._wheel_mode == "pause" else ""
             )
             repolish(self.inp_pause_jump)
-        avail_tuple = tuple(ui_commands.active_wheel_modes(self._bindings, self._visible_ids))
-        if self._last_wheel_avail is not None and avail_tuple != self._last_wheel_avail:
-            self._schedule_pause_align()
-        self._last_wheel_avail = avail_tuple
+        self._last_wheel_avail = tuple(ui_commands.active_wheel_modes(self._bindings, self._visible_ids))
 
     def _refresh_shortcut_map(self) -> None:
         self._token_to_cmds = {}
@@ -181,20 +181,34 @@ class _ShortcutsMixin:
 
     def _sync_jump_box(self) -> None:
         pauses = self.session.ordered_pauses()
-        new_total = f" {len(pauses)}"
-        self.lbl_pause_total.setText(new_total)
-        if not self.inp_pause_jump.hasFocus():
-            ord_idx = self.session.pause_index_of(self.session.selected_pause_id)
-            self.inp_pause_jump.setText(str(ord_idx) if ord_idx is not None else "")
+        p_ord = self.session.pause_index_of(self.session.selected_pause_id)
+        self.settings.sync_pause_nav(len(pauses), p_ord)
+        jitters = self.session.ordered_jitters()
+        j_ord = self.session.jitter_index_of(self.session.selected_jitter_id)
+        self.settings.sync_jitter_nav(len(jitters), j_ord)
 
-    def _on_pause_jump_return(self) -> None:
+    def _on_pause_jump_index(self, idx: int) -> None:
         self._clear_transient_status_override()
-        raw = self.inp_pause_jump.text().strip()
-        if raw.isascii() and raw.isdigit():
-            seg = self.session.jump_to_pause_index(int(raw))
+        if idx >= 1:
+            seg = self.session.jump_to_pause_index(idx)
             if seg is not None:
                 self.timeline.ensure_pointer_visible()
         self.inp_pause_jump.clearFocus()
+        self.video_canvas.setFocus()
+        self._sync_jump_box()
+        self._refresh_info_line()
+
+    def _on_pause_jump_return(self) -> None:
+        raw = self.inp_pause_jump.text().strip()
+        self._on_pause_jump_index(int(raw) if (raw.isascii() and raw.isdigit()) else -1)
+
+    def _on_jitter_jump_index(self, idx: int) -> None:
+        self._clear_transient_status_override()
+        if idx >= 1:
+            seg = self.session.jump_to_jitter_index(idx)
+            if seg is not None:
+                self.timeline.ensure_pointer_visible()
+        self.inp_jitter_jump.clearFocus()
         self.video_canvas.setFocus()
         self._sync_jump_box()
         self._refresh_info_line()
@@ -239,6 +253,51 @@ class _ShortcutsMixin:
         else:
             self.session.set_single_pause_mode(seg_id, action, params)
 
+    def _trigger_jitter_cmd(self, frame_idx: int | None = None) -> None:
+        had_override = bool(self._status_override)
+        self._clear_transient_status_override()
+        if had_override and not self._status_override:
+            self._refresh_info_line()
+        if frame_idx is not None:
+            self.session.toggle_jitter_at_frame(frame_idx)
+            return
+        seg_id = None
+        if self.session.total_frames > 0:
+            cur = self.session.preview_cursor()
+            for seg in self.session.jitter_segments:
+                if int(seg["start"]) <= cur <= int(seg["end"]):
+                    seg_id = int(seg["id"])
+                    if self.session.selected_jitter_id != seg_id:
+                        self.session.select_jitter(seg_id)
+                    break
+        if seg_id is None:
+            seg_id = self.session.selected_jitter_id
+        if seg_id is None:
+            return
+        self.session.toggle_jitter_mode(seg_id)
+
+    def _dispatch_shortcut_cmds(self, cids: list[str]) -> None:
+        eff = list(cids)
+        if "pause_cycle" in eff and "jitter_toggle" in eff:
+            cur = self.session.preview_cursor() if self.session.total_frames > 0 else -1
+            in_jitter = any(int(s["start"]) <= cur <= int(s["end"]) for s in self.session.jitter_segments)
+            in_pause = any(int(s["start"]) <= cur <= int(s["end"]) for s in self.session.pause_segments)
+            if in_jitter:
+                drop = "pause_cycle"
+            elif in_pause:
+                drop = "jitter_toggle"
+            elif getattr(self, "_last_selected_kind", "pause") == "jitter" and self.session.selected_jitter_id is not None:
+                drop = "pause_cycle"
+            elif self.session.selected_pause_id is not None:
+                drop = "jitter_toggle"
+            elif self.session.selected_jitter_id is not None:
+                drop = "pause_cycle"
+            else:
+                drop = "jitter_toggle"
+            eff = [c for c in eff if c != drop]
+        for cid in eff:
+            self.registry.execute(cid)
+
     def _cycle_preview_speed(self) -> None:
         cur = self.speed_combo.currentText() or "1x"
         idx = _PREVIEW_SPEEDS.index(cur) if cur in _PREVIEW_SPEEDS else _PREVIEW_SPEEDS.index("1x")
@@ -255,6 +314,8 @@ class _ShortcutsMixin:
         tf = int(frame_idx) if frame_idx is not None else None
         if cmd_id == "pause_cycle":
             self._trigger_pause_cmd("cycle", tf)
+        elif cmd_id == "jitter_toggle":
+            self._trigger_jitter_cmd(tf)
         elif cmd_id in {"pause_keep", "pause_auto", "pause_all"}:
             self._trigger_pause_cmd(cmd_id.split("_", 1)[1], tf)
         elif cmd_id == "pause_toggle_subblock":

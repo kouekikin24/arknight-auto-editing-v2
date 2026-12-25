@@ -15,6 +15,7 @@ import threading
 import cv2
 import numpy as np
 
+from frame_types import FRAME_TYPE_0_2X
 from video_io import (
     CMD_PLAY,
     CMD_SEEK_LATEST,
@@ -909,6 +910,8 @@ class _PlaybackMixin:
                 self.current_frame_idx = 0
                 self.pause_segments = []
                 self.speed_segments = []
+                self.jitter_report = None
+                self.jitter_segments = []
                 self.clip_segments = []
                 self.states_array = None
                 self.diffs_array = None
@@ -924,6 +927,7 @@ class _PlaybackMixin:
                 self.effective_match = ""
                 self.non_16x9_fallback_reason = ""
                 self.selected_pause_id = None
+                self.selected_jitter_id = None
                 self._undo_stack.clear()
                 self._redo_stack.clear()
                 self._drag_start_snapshot = None
@@ -995,6 +999,8 @@ class _PlaybackMixin:
         self._emit("on_play_state", False)
         self._emit("on_pause_selected", None, "")
         self._emit("on_pause_counts", pauses_snap)
+        self._emit("on_jitter_selected", None, "")
+        self._emit("on_jitter_counts", [])
         self._emit("on_perf_updated", {})
         self._emit("on_bitrate_probed", None)
         self._emit("on_video_loaded", {
@@ -1590,9 +1596,27 @@ class _PlaybackMixin:
     def _speed_segs_snap(self) -> list[tuple[int, int, int]]:
         return [(s["start"], s["end"], s["type"]) for s in self.speed_segments]
 
-    def _all_skip_segs_snap(self) -> list[tuple[int, int]]:
-        if self._skip_segs_cache is None:
-            self._skip_segs_cache = _resolve_hook("compute_skip_segs", compute_skip_segs, _ORIG_COMPUTE_SKIP_SEGS, "editor_session.segments")(self.pause_segments, self.clip_segments)
+    def _all_skip_segs_snap(self, cut_02: bool | None = None) -> list[tuple[int, int]]:
+        if cut_02 is None:
+            cut_02 = bool(self._get_params().get("cut_02"))
+        if self._skip_segs_cache is None or self._skip_cut_02 != cut_02:
+            skip_fn = _resolve_hook("compute_skip_segs", compute_skip_segs, _ORIG_COMPUTE_SKIP_SEGS, "editor_session.segments")
+            if skip_fn is _ORIG_COMPUTE_SKIP_SEGS:
+                skip = skip_fn(self.pause_segments, self.clip_segments, self.jitter_segments)
+            else:
+                skip = list(skip_fn(self.pause_segments, self.clip_segments))
+                for s in self.jitter_segments:
+                    if s.get("mode", "keep") == "cut":
+                        st = max(0, int(s["start"]))
+                        ed_ex = int(s["stop"]) if "stop" in s else int(s["end"]) + 1
+                        if ed_ex > st:
+                            skip.append((st, ed_ex))
+            if cut_02 and self.states_array is not None:
+                slow = self.states_array == FRAME_TYPE_0_2X
+                edges = np.flatnonzero(np.diff(slow, prepend=False, append=False))
+                skip.extend((int(a), int(b)) for a, b in edges.reshape(-1, 2))
+            self._skip_cut_02 = cut_02
+            self._skip_segs_cache = skip
         return self._skip_segs_cache
 
     def _invalidate_skip_cache(self) -> None:
@@ -1714,9 +1738,9 @@ class _PlaybackMixin:
                 "speed_multiplier": speed_multiplier,
                 "skip_trimmed": self.skip_trimmed,
                 "speedup_1x": p["speedup_1x"],
-                "speedup_02": p["speedup_02"],
+                "speedup_02": p["speedup_02"] and not p.get("cut_02"),
                 "speedup_02_factor": p["speedup_02_factor"],
-                "pause_segs": self._all_skip_segs_snap(),
+                "pause_segs": self._all_skip_segs_snap(bool(p.get("cut_02"))),
                 "speed_segs": self._speed_segs_snap(),
                 "canvas_wh": self.canvas_wh,
             },

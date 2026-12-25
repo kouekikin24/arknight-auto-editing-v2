@@ -1,4 +1,4 @@
-# qt_ui/settings_panel/tab_basic.py —— 基础页（Tab 0：分析参数、FFmpeg 路径与 0.2x 加速联动）
+# qt_ui/settings_panel/tab_basic.py —— 基础页（Tab 0：变速与回正、时间轴与预览、快捷键）与 FFmpeg 辅助
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QLineEdit,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -27,7 +26,6 @@ from qt_ui.theme import ToggleSwitch, style_combo_popup, style_popup_menu, vecto
 from .controls import _FlowLayout, _RichComboDelegate, _RightAlignedComboBox
 from .helpers import (
     _ZOOM_ANCHOR_ITEMS,
-    _default_cpu_threads,
     _format_ffmpeg_caps,
     _mk_card,
     _mk_form_row,
@@ -41,100 +39,59 @@ from .helpers import (
 
 
 class _BasicTabMixin:
-    """基础页（Tab 0：分析参数、FFmpeg 路径与 0.2x 加速联动）。"""
+    """基础页（Tab 0：变速与回正、时间轴与预览、快捷键）与 FFmpeg 路径解析辅助。"""
 
     def _build_basic(self, tab: QWidget) -> None:
         self.basic_scroll, content, lay = self._wrap_tab_scroll(tab, spacing=6, margins=(2, 2, 4, 4))
 
-        lay.addWidget(_mk_sec_header("分析参数与变速", content, first=True))
+        lay.addWidget(_mk_sec_header("变速与回正", content, first=True))
         c1, c1_lay = _mk_card(content, (6, 6, 6, 6))
         c1_lay.setSpacing(3)
 
-        self.batch_size_spin = _mk_spin_82(QSpinBox())
-        self.batch_size_spin.setRange(1, 512)
-        self.batch_size_spin.setValue(128)
-        self.proc_w_spin = _mk_spin_82(QSpinBox())
-        self.proc_w_spin.setRange(100, 1920)
-        self.proc_w_spin.setValue(400)
-        self.proc_h_spin = _mk_spin_82(QSpinBox())
-        self.proc_h_spin.setRange(100, 1080)
-        self.proc_h_spin.setValue(225)
-        self.threads_spin = _mk_spin_82(QSpinBox())
-        self.threads_spin.setRange(1, 64)
-        self.threads_spin.setValue(_resolve_hook("_default_cpu_threads", _default_cpu_threads, "qt_ui.settings_panel.helpers")())
-
-        spin_rows = (
-            ("批处理大小", self.batch_size_spin),
-            ("处理宽度", self.proc_w_spin),
-            ("处理高度", self.proc_h_spin),
-            ("线程数", self.threads_spin),
-        )
-        for idx, (txt, sp) in enumerate(spin_rows):
-            if idx > 0:
-                c1_lay.addWidget(_mk_hline())
-            c1_lay.addWidget(_mk_form_row(txt, sp))
-        c1_lay.addWidget(_mk_hline())
-
-        self.speedup_1x_chk = ToggleSwitch("1x 区域以 2x 播放")
+        self.speedup_1x_chk = ToggleSwitch("1× 区域以 2× 播放")
         self.speedup_1x_chk.setChecked(True)
-        c1_lay.addWidget(_mk_toggle_row("1x 区域以 2x 播放", self.speedup_1x_chk))
+        c1_lay.addWidget(_mk_toggle_row("1× 区域以 2× 播放", self.speedup_1x_chk))
         c1_lay.addWidget(_mk_hline())
 
-        self.speedup_02x_chk = ToggleSwitch("0.2x 区域加速")
+        self.speedup_02x_chk = ToggleSwitch("0.2× 区域加速")
         self.speedup_02x_chk.setChecked(True)
-        self.speedup_02x_chk.toggled.connect(self._sync_speedup_02x_state)
-        c1_lay.addWidget(_mk_toggle_row("0.2x 区域加速", self.speedup_02x_chk))
+        self.speedup_02x_chk.setToolTip(
+            "开启后按下方倍率加速 0.2× 片段；如需裁剪 0.2×，请在「暂停/回正」页底部批量切换。"
+        )
+        self.speedup_02x_chk.toggled.connect(self._on_speedup_02x_toggled)
+        c1_lay.addWidget(_mk_toggle_row("0.2× 区域加速", self.speedup_02x_chk))
         c1_lay.addWidget(_mk_hline())
 
         self.speedup_02x_factor_spin = _mk_spin_82(QSpinBox())
         self.speedup_02x_factor_spin.setRange(2, 20)
         self.speedup_02x_factor_spin.setValue(10)
-        c1_lay.addWidget(_mk_form_row("0.2x 加速倍率", self.speedup_02x_factor_spin))
-        self._sync_speedup_02x_state()
+        self.speedup_02x_factor_spin.valueChanged.connect(lambda _v: self._sync_speedup_02x_state())
+        c1_lay.addWidget(_mk_form_row("0.2× 加速倍率", self.speedup_02x_factor_spin))
         c1_lay.addWidget(_mk_hline())
+
+        self.mark_jitter_chk = ToggleSwitch("分析时标记回正")
+        self.mark_jitter_chk.setToolTip(
+            "与模板同步检测镜头回正，默认全部保留；分析后可在时间轴或「暂停/回正」页切换裁剪。"
+        )
+        c1_lay.addWidget(_mk_toggle_row("分析时标记回正", self.mark_jitter_chk))
+        lay.addWidget(c1)
+
+        lay.addWidget(_mk_sec_header("时间轴与预览", content))
+        c2, c2_lay = _mk_card(content, (6, 6, 6, 6))
+        c2_lay.setSpacing(3)
 
         self.key_repeat_speed_spin = _mk_spin_82(QSpinBox())
         self.key_repeat_speed_spin.setRange(1, 120)
         self.key_repeat_speed_spin.setValue(30)
-        c1_lay.addWidget(_mk_form_row("←→ 连续步进速度（帧/秒）", self.key_repeat_speed_spin))
-        c1_lay.addWidget(_mk_hline())
+        c2_lay.addWidget(_mk_form_row("←→ 连续步进速度（帧/秒）", self.key_repeat_speed_spin))
+        c2_lay.addWidget(_mk_hline())
 
         self.zoom_anchor_combo = _RightAlignedComboBox()
         _resolve_hook("style_combo_popup", style_combo_popup)(self.zoom_anchor_combo)
         for z_lbl, z_key, z_desc in _ZOOM_ANCHOR_ITEMS:
             self.zoom_anchor_combo.addItem(z_lbl, z_key)
             self.zoom_anchor_combo.setItemData(self.zoom_anchor_combo.count() - 1, z_desc, _RichComboDelegate.DESC_ROLE)
-        c1_lay.addWidget(_mk_form_row("时间轴缩放中心", self.zoom_anchor_combo))
-        lay.addWidget(c1)
-
-        lay.addWidget(_mk_sec_header("FFmpeg", content))
-        c2, c2_lay = _mk_card(content, (10, 7, 10, 7))
-        c2_lay.setSpacing(5)
-        ff_row = QHBoxLayout()
-        ff_row.setSpacing(6)
-        ff_row.addWidget(_mk_label("路径", muted=True))
-        self.ffmpeg_path_edit = QLineEdit("auto")
-        self.ffmpeg_path_edit.setMinimumWidth(60)
-        self.ffmpeg_path_edit.textChanged.connect(self._on_ffmpeg_text_changed)
-        ff_row.addWidget(self.ffmpeg_path_edit, 1)
-        self.browse_ffmpeg_btn = QPushButton("浏览…")
-        self.browse_ffmpeg_btn.setProperty("role", "subtle")
-        self.browse_ffmpeg_btn.clicked.connect(self._browse_ffmpeg)
-        ff_row.addWidget(self.browse_ffmpeg_btn)
-        c2_lay.addLayout(ff_row)
-        c2_lay.addWidget(_mk_hline())
-
-        self.ffmpeg_resolved_lbl = _mk_label("", wrap=True, monospace=True)
-        c2_lay.addWidget(self.ffmpeg_resolved_lbl)
-        self.ffmpeg_caps_lbl = _mk_label("版本：待探测… | 硬解 - | 硬编 - | 软编 -", muted=True, wrap=True)
-        c2_lay.addWidget(self.ffmpeg_caps_lbl)
-        self.ffmpeg_hint_lbl = _mk_label(
-            "规则：auto 优先程序目录内置版，其次系统 PATH；手动更换请选带硬件编解码的版本。",
-            dim=True,
-            wrap=True,
-        )
-        c2_lay.addWidget(self.ffmpeg_hint_lbl)
-        self._refresh_ffmpeg_resolved()
+        c2_lay.addWidget(_mk_form_row("时间轴缩放中心", self.zoom_anchor_combo))
         lay.addWidget(c2)
 
         lay.addSpacing(6)
@@ -187,6 +144,21 @@ class _BasicTabMixin:
         sc_tabs_row.addWidget(self.btn_sc_tab_mouse, 1)
         sc_tabs_row.addWidget(self.btn_sc_tab_kb, 1)
         sc_body_lay.addLayout(sc_tabs_row)
+
+        self.sc_coexist_note = QFrame(self._sc_body)
+        self.sc_coexist_note.setProperty("mNote", True)
+        co_lay = QVBoxLayout(self.sc_coexist_note)
+        co_lay.setContentsMargins(8, 5, 8, 5)
+        co_lbl = _mk_label(
+            "「暂停切换」与「回正切换」允许共用同一按键（默认鼠标右键），按时间轴点击对象自动识别，不报冲突。",
+            muted=True,
+            wrap=True,
+        )
+        co_f = co_lbl.font()
+        co_f.setPointSize(9)
+        co_lbl.setFont(co_f)
+        co_lay.addWidget(co_lbl)
+        sc_body_lay.addWidget(self.sc_coexist_note)
 
         self.sc_conflict_box = QFrame(self._sc_body)
         self.sc_conflict_box.setProperty("scConflictBox", True)
@@ -345,7 +317,20 @@ class _BasicTabMixin:
         if p:
             self.ffmpeg_path_edit.setText(p)
 
+    def _on_speedup_02x_toggled(self, checked: bool) -> None:
+        if self._closing:
+            return
+        if checked and self._cut_02x:
+            self._cut_02x = False
+        self._sync_speedup_02x_state()
+
     def _sync_speedup_02x_state(self) -> None:
         if self._closing or not hasattr(self, "speedup_02x_factor_spin"):
             return
+        if self._cut_02x and self.speedup_02x_chk.isChecked():
+            self.speedup_02x_chk.blockSignals(True)
+            self.speedup_02x_chk.setChecked(False)
+            self.speedup_02x_chk.blockSignals(False)
         self.speedup_02x_factor_spin.setEnabled(self.speedup_02x_chk.isChecked())
+        if hasattr(self, "_sync_02x_batch_ui"):
+            self._sync_02x_batch_ui()

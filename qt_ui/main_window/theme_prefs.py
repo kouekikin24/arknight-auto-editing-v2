@@ -58,10 +58,7 @@ class _ThemePrefsMixin:
                     self.move(x, y)
 
     def _refresh_icons(self, pal: dict[str, str]) -> None:
-        muted = pal.get("muted_fg", "#A4A4AE")
         self.setWindowIcon(_resolve_hook("vector_icon", vector_icon)("app_icon", pal.get("accent", "#4CC2FF"), 32))
-        self.btn_prev_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("prev", muted, 10))
-        self.btn_next_pause.setIcon(_resolve_hook("vector_icon", vector_icon)("next", muted, 10))
         self._sync_play_button()
         self._sync_audio_ui()
 
@@ -155,10 +152,6 @@ class _ThemePrefsMixin:
             left_w = max(520, total - right_w)
             self.splitter.setSizes([left_w, right_w])
             self._sync_top_bar_widths()
-            if self.isVisible():
-                self._sync_pause_center_align()
-            else:
-                self._schedule_pause_align()
 
     def _current_geometry_str(self) -> str:
         if self.isMaximized() or self.isFullScreen():

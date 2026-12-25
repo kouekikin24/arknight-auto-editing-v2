@@ -165,6 +165,11 @@ class CommandSpec:
             )
 
 
+COEXISTENT_COMMAND_PAIRS: tuple[frozenset[str], ...] = (
+    frozenset({"pause_cycle", "jitter_toggle"}),
+)
+
+
 DEFAULT_COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("step_prev", "上一帧", "播放与导航", ("Left",), "read",
                 hold_repeat=True, description="后退 1 帧（支持长按连发）", device_tab="keyboard"),
@@ -174,31 +179,37 @@ DEFAULT_COMMANDS: tuple[CommandSpec, ...] = (
                 description="定位并选中上一个暂停区间", device_tab="keyboard"),
     CommandSpec("jump_next_pause", "下一暂停", "播放与导航", ("]",), "read",
                 description="定位并选中下一个暂停区间", device_tab="keyboard"),
+    CommandSpec("jump_prev_jitter", "上一回正", "播放与导航", ("Alt+[",), "read",
+                description="定位并选中上一个回正区间", device_tab="keyboard"),
+    CommandSpec("jump_next_jitter", "下一回正", "播放与导航", ("Alt+]",), "read",
+                description="定位并选中下一个回正区间", device_tab="keyboard"),
     CommandSpec("timeline_zoom_in", "时间轴放大", "时间轴", ("Ctrl+Wheel:Up",), "read",
                 description="围绕当前位置放大时间轴", device_tab="keyboard"),
     CommandSpec("timeline_zoom_out", "时间轴缩小", "时间轴", ("Ctrl+Wheel:Down",), "read",
                 description="围绕当前位置缩小时间轴", device_tab="keyboard"),
     CommandSpec("timeline_pan", "时间轴平移", "时间轴", ("Mouse:Middle",), "read",
                 input_kind="mouse_drag", description="按住拖动平移已放大的时间轴", device_tab="mouse"),
-    CommandSpec("pause_cycle", "暂停切换", "暂停编辑", ("Mouse:Right",), "write",
-                description="按设定模式序列循环切换暂停段模式", device_tab="mouse"),
+    CommandSpec("pause_cycle", "暂停切换", "暂停/回正", ("Mouse:Right",), "write",
+                description="按设定模式序列循环切换暂停段模式（可与回正切换共用按键）", device_tab="mouse"),
+    CommandSpec("jitter_toggle", "回正切换", "暂停/回正", ("Mouse:Right",), "write",
+                description="在保留与裁剪之间切换回正段（可与暂停切换共用按键）", device_tab="mouse"),
     CommandSpec("undo", "撤销", "时间轴与编辑", ("Ctrl+Z",), "write",
-                description="撤销上一步时间轴/暂停模式修改", device_tab="keyboard"),
+                description="撤销上一步时间轴/暂停/回正修改", device_tab="keyboard"),
     CommandSpec("redo", "重做", "时间轴与编辑", ("Ctrl+Y",), "write",
                 description="重做已撤销的修改", device_tab="keyboard"),
-    CommandSpec("pause_keep", "暂停：全部保留", "暂停编辑", (), "write",
+    CommandSpec("pause_keep", "暂停：全部保留", "暂停/回正", (), "write",
                 default_visible=False, description="将当前选中暂停段设为全部保留", device_tab="keyboard"),
-    CommandSpec("pause_auto", "暂停：按设置裁剪", "暂停编辑", (), "write",
+    CommandSpec("pause_auto", "暂停：按设置裁剪", "暂停/回正", (), "write",
                 default_visible=False, description="将当前选中暂停段设为按设置裁剪", device_tab="keyboard"),
-    CommandSpec("pause_all", "暂停：全部裁剪", "暂停编辑", (), "write",
+    CommandSpec("pause_all", "暂停：全部裁剪", "暂停/回正", (), "write",
                 default_visible=False, description="将当前选中暂停段设为全部裁剪", device_tab="keyboard"),
-    CommandSpec("pause_toggle_subblock", "暂停：切小块删留", "暂停编辑", (), "write",
+    CommandSpec("pause_toggle_subblock", "暂停：切小块删留", "暂停/回正", (), "write",
                 default_visible=False, description="切换暂停段内部小块的删除/保留状态", device_tab="keyboard"),
     CommandSpec("cycle_preview_speed", "切换预览倍速", "播放与导航", (), "read",
                 default_visible=False, description="循环切换预览播放倍速", device_tab="keyboard"),
     CommandSpec("timeline_zoom_reset", "重置时间轴缩放", "时间轴", (), "read",
-                default_visible=False, description="恢复时间轴 1.0x 全览", device_tab="keyboard"),
-    CommandSpec("clear_pause_selection", "取消暂停选中", "暂停编辑", (), "read",
+                default_visible=False, description="恢复时间轴 1.0× 全览", device_tab="keyboard"),
+    CommandSpec("clear_pause_selection", "取消暂停选中", "暂停/回正", (), "read",
                 default_visible=False, description="清除当前暂停段选中状态", device_tab="keyboard"),
     CommandSpec("wheel_step", "滚轮切过帧", "时间轴", ("Mouse:X1",), "read",
                 input_kind="wheel_mode", default_visible=True,
@@ -598,11 +609,15 @@ def find_conflicts(
             grouped.setdefault(norm, [])
             if cmd_id not in grouped[norm]:
                 grouped[norm].append(cmd_id)
-    return {tok: ids for tok, ids in grouped.items() if len(ids) >= 2}
+    return {
+        tok: ids
+        for tok, ids in grouped.items()
+        if len(ids) >= 2 and not (len(ids) == 2 and frozenset(ids) in COEXISTENT_COMMAND_PAIRS)
+    }
 
 
 _MODE_ORDER = ("keep", "auto", "all")
-_MODE_SHORT = {"keep": "保留", "auto": "按设置", "all": "全删"}
+_MODE_SHORT = {"keep": "保留", "auto": "按设置", "all": "裁剪"}
 
 
 def _join_cn(head: str, tail: str) -> str:
@@ -631,6 +646,7 @@ def format_timeline_hint(
         parts.append(_join_cn(" / ".join(format_token(t) for t in pan_toks), "平移"))
     parts.append("左键选段")
     cycle_toks = active_toks("pause_cycle")
+    jitter_toks = active_toks("jitter_toggle")
     if cycle_toks:
         raw_modes = set(pause_cycle_modes) if pause_cycle_modes is not None else {"auto", "all"}
         canon = [m for m in _MODE_ORDER if m in raw_modes]
@@ -638,7 +654,14 @@ def format_timeline_hint(
             canon = ["auto", "all"]
         chain = "⇄".join(_MODE_SHORT[m] for m in canon)
         head = _join_cn("/".join(format_token(t) for t in cycle_toks), "切暂停")
-        parts.append(f"{head}({chain})")
+        piece = f"{head}({chain})"
+        if jitter_toks and set(jitter_toks) == set(cycle_toks):
+            piece += "/回正(保留⇄裁剪)"
+            jitter_toks = []
+        parts.append(piece)
+    if jitter_toks:
+        jhead = _join_cn("/".join(format_token(t) for t in jitter_toks), "切回正")
+        parts.append(f"{jhead}(保留⇄裁剪)")
     parts.append("拖青条调边缘")
     return " | ".join(parts)
 

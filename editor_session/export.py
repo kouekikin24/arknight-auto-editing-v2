@@ -21,6 +21,7 @@ from .segments import (
     _export_source,
     build_valid_segments_for_export,
     copy_edit_segments,
+    copy_jitter_segments,
     eta_text,
     format_export_report,
     format_segment_export_report,
@@ -31,6 +32,7 @@ _ORIG__CLOCK_STATUS_PCT = _clock_status_pct
 _ORIG__EXPORT_SOURCE = _export_source
 _ORIG_BUILD_VALID_SEGMENTS_FOR_EXPORT = build_valid_segments_for_export
 _ORIG_COPY_EDIT_SEGMENTS = copy_edit_segments
+_ORIG_COPY_JITTER_SEGMENTS = copy_jitter_segments
 _ORIG_ETA_TEXT = eta_text
 _ORIG_FORMAT_EXPORT_REPORT = format_export_report
 _ORIG_FORMAT_SEGMENT_EXPORT_REPORT = format_segment_export_report
@@ -150,6 +152,9 @@ class _ExportMixin:
                 pauses_snap, clips_snap = _resolve_hook("copy_edit_segments", copy_edit_segments, _ORIG_COPY_EDIT_SEGMENTS, "editor_session.segments")(
                     self.pause_segments, self.clip_segments
                 )
+                jitters_snap = _resolve_hook("copy_jitter_segments", copy_jitter_segments, _ORIG_COPY_JITTER_SEGMENTS, "editor_session.segments")(
+                    self.jitter_segments
+                )
                 speeds_snap = [dict(s) for s in self.speed_segments]
                 need_probe_unanalyzed = bool(
                     not scope_path
@@ -157,6 +162,7 @@ class _ExportMixin:
                     and not pauses_snap
                     and not clips_snap
                     and not speeds_snap
+                    and not jitters_snap
                 )
         if err_kind is not None:
             self._emit(err_kind, err_title, err_msg)
@@ -229,9 +235,13 @@ class _ExportMixin:
                 else np.zeros(total_frames, dtype=np.int8)
             )
             try:
+                del_kw: dict[str, Any] = {"cut_02": p.get("cut_02", False)}
+                if any(s.get("mode") == "cut" for s in jitters_snap):
+                    del_kw["jitter_segments"] = jitters_snap
                 to_del = analyzer.build_delete_set(
                     total_frames, states, pauses_snap, speeds_snap,
                     clips_snap, p["speedup_1x"], p["speedup_02"], p["speedup_02_factor"],
+                    **del_kw,
                 )
             except (ValueError, IndexError) as exc:
                 return _abort_reserved("on_error", "无法生成剪辑清单", str(exc))
@@ -481,6 +491,9 @@ class _ExportMixin:
                 pauses_snap, clips_snap = _resolve_hook("copy_edit_segments", copy_edit_segments, _ORIG_COPY_EDIT_SEGMENTS, "editor_session.segments")(
                     self.pause_segments, self.clip_segments
                 )
+                jitters_snap = _resolve_hook("copy_jitter_segments", copy_jitter_segments, _ORIG_COPY_JITTER_SEGMENTS, "editor_session.segments")(
+                    self.jitter_segments
+                )
                 speeds_snap = [dict(s) for s in self.speed_segments]
                 need_probe_unanalyzed = bool(
                     not scope_path
@@ -488,6 +501,7 @@ class _ExportMixin:
                     and not pauses_snap
                     and not clips_snap
                     and not speeds_snap
+                    and not jitters_snap
                 )
         if err_kind is not None:
             self._emit(err_kind, err_title, err_msg)
@@ -552,9 +566,14 @@ class _ExportMixin:
             split = bool(p.get("split_by_speed", False))
             merge_pause = bool(p.get("merge_pause_ops", True))
             try:
-                segs = _resolve_hook("build_valid_segments_for_export", build_valid_segments_for_export, _ORIG_BUILD_VALID_SEGMENTS_FOR_EXPORT, "editor_session.segments")(
+                seg_fn = _resolve_hook("build_valid_segments_for_export", build_valid_segments_for_export, _ORIG_BUILD_VALID_SEGMENTS_FOR_EXPORT, "editor_session.segments")
+                seg_kw: dict[str, Any] = {"cut_02": p.get("cut_02", False)}
+                if any(s.get("mode") == "cut" for s in jitters_snap):
+                    seg_kw["jitter_segments"] = jitters_snap
+                segs = seg_fn(
                     total_frames, states, pauses_snap,
                     speeds_snap, clips_snap, split, merge_pause,
+                    **seg_kw,
                 )
             except (ValueError, IndexError) as exc:
                 return _abort_reserved("on_error", "无法生成分段剪辑清单", str(exc))
